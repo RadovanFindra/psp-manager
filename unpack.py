@@ -101,6 +101,10 @@ import fastxor
 import Cryptodome.Cipher.AES
 import Cryptodome.Util.Counter
 import Cryptodome.Hash
+import Cryptodome.Hash.CMAC
+import Cryptodome.Hash.HMAC
+import Cryptodome.Hash.SHA1
+import Cryptodome.Hash.SHA256
 
 ## pip install packaging
 ## https://pypi.org/project/packaging/

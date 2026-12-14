@@ -1,198 +1,168 @@
-import sqlite3
+import argparse
 import os
 import shutil
-import argparse
 import tkinter as tk
-from tkinter import filedialog
-import threading
+
+from common import (BASE_DIR, SAVEDATA_DIR, connect, db_state_text, drop_table,
+                    run_in_background, selected_id, set_icon, table_exists)
 
 
-def Copy(ID, path):
-    conn = sqlite3.connect('games.sqlite')
-    c = conn.cursor()
-    c.execute("SELECT Folder_Name FROM saves WHERE ID = ?", (ID,))
-    folder_name = c.fetchone()
-    if folder_name:
-        folder_name = folder_name[0]
-        source_folder = os.path.join('SAVEDATA', folder_name)
-        print(source_folder)
-        if os.path.exists(source_folder):
-            copy_thread = threading.Thread(target= shutil.copytree, args=(source_folder, path + folder_name))
-            copy_thread.start()
-            def check_thread(thread):
-                if thread.is_alive():
-                    root.after(1000, check_thread, thread)
-                else:
-                    state.set("Done")
-    check_thread(copy_thread)
-            
-    return 0
+def build_database(folder):
+    """Index save folders by the game ID (e.g. ULES00502) inside their name."""
+    if table_exists("saves"):
+        return "Database already exists, drop it first"
+    folder = os.path.join(BASE_DIR, folder)
+    os.makedirs(folder, exist_ok=True)
+    with connect() as conn:
+        # Same rule as before: a game ID only counts if it is unique in `games`.
+        counts = {}
+        for game_id, name in conn.execute("SELECT Game_ID, Name FROM games"):
+            counts.setdefault(game_id, []).append(name)
+        names = {gid: n[0] for gid, n in counts.items() if len(n) == 1}
+        id_lengths = sorted({len(gid) for gid in names})
 
-def table_exists():
-    conn = sqlite3.connect('games.sqlite')
-    c = conn.cursor()
-    c.execute("SELECT Name FROM sqlite_master WHERE type='table' AND name='saves'")
-    table_exists = c.fetchone()
-    if table_exists:
-        return "Builded"
-    else:
-        return "Not Builded"
-    
-def drop_database():
-    conn = sqlite3.connect('games.sqlite')
-    c = conn.cursor()
-    c.execute('DROP TABLE IF EXISTS saves')
-    conn.commit()
-    return 0
+        rows = []
+        for save in os.listdir(folder):
+            match = next((save[i:i + n] for i in range(len(save)) for n in id_lengths
+                          if save[i:i + n] in names), None)
+            if match:
+                rows.append((match, names[match], save))
 
-def build_databaze(folder_name):
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS saves (
+                ID INTEGER PRIMARY KEY,
+                Game_ID TEXT,
+                Name TEXT,
+                Folder_Name TEXT
+            )""")
+        conn.executemany("INSERT INTO saves (Game_ID, Name, Folder_Name) VALUES (?, ?, ?)", rows)
+        conn.commit()
+    return f"Database built ({len(rows)} saves)"
 
-    # Connect to the SQLite database
-    conn = sqlite3.connect('games.sqlite')
-    c = conn.cursor()
 
-    if table_exists() == "Builded":
-        print("Database already exists. Skipping...")
-        return 0
-
-    # Create table
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS saves (
-            ID INTEGER PRIMARY KEY,
-            Game_ID TEXT,
-            Name TEXT,
-            Folder_Name TEXT
-        )
-    ''')
-
-    conn = sqlite3.connect('games.sqlite')
-    c = conn.cursor()
-    folders = os.listdir(folder_name)
-    for folder in folders:
-        for i in range(len(folder)):
-            for j in range(i + 9, len(folder) + 1):
-                substring = folder[i:j]
-                c.execute("SELECT Game_ID, Name FROM games WHERE Game_ID = ?", (substring,))
-                rows = c.fetchall()
-                if len(rows) == 1:
-                    Game_ID = rows[0][0]
-                    Game_Name = rows[0][1]
-                    c.execute("INSERT INTO saves (Game_ID, Name, Folder_Name) VALUES (?, ?, ?)", (Game_ID, Game_Name, folder))
-                    break
-    print("Saving changes...")
-    conn.commit()
-    return 0
-
-def select_folder():
-    folder_selected = filedialog.askdirectory()
-    if folder_selected == "":
-        return "No folder selected"
-    if not os.path.isdir(folder_selected):
-        return "Invalid folder selected"
-    if "PSP" not in os.listdir(folder_selected):
-        return "Selected folder does not contain 'PSP' folder"
-    return folder_selected
-
-def Database_finder(name, outputList):
-
-    conn = sqlite3.connect('games.sqlite')
-    
-    c = conn.cursor()
-    c.execute('SELECT ID, Name FROM saves WHERE Name like ?', (name+"%",))
-    rows = c.fetchall()
-    outputList.delete(0, tk.END)
+def find_saves(name, output_list):
+    rows = []
+    if table_exists("saves"):
+        with connect() as conn:
+            rows = conn.execute(
+                "SELECT ID, Name, Folder_Name FROM saves WHERE Name LIKE ? ORDER BY Name, Folder_Name",
+                (name + "%",)).fetchall()
+    output_list.delete(0, tk.END)
     for row in rows:
-        outputList.insert(tk.END, f"{row[0]}: {row[1]}")
-
-def Database_lookup(ID, table):
-    conn = sqlite3.connect('games.sqlite')
-    c = conn.cursor()
-    c.execute(f"SELECT * FROM {table} WHERE ID = ?", (ID,))
-    row = c.fetchone()
-    print(row)
-    return row
-
-def setWindowProperties(window):
-   
-    window.title("PSP Save Game Manager")
-    window.geometry("840x460+400+200")
-    window.resizable(width=False, height=False)
-    window.iconbitmap("psp.ico")
-
-    path = args.path.replace("GAME", "SAVEDATA")
-    print(path)
-    pathText = tk.Text(window, height=1, width=len(path))
-    pathText.grid(row=0, column=0, sticky="w", padx=10, pady=10)
-    pathText.insert(tk.END, path)
-    pathText.config(state="disabled")
-
-    labelUrl = tk.Label(window, text="Zadajte nazov zlozky: ")
-    labelUrl.grid(row=1, column=0, sticky="w", padx=10, pady=10)
-    
-    outputList = tk.Listbox(window, width=0, height=20 )
-    outputList.grid(row=4, column=0, columnspan=2, rowspan=20)
-    outputList.bind("<Return>", lambda event: Copy(outputList.get(tk.ACTIVE).split(" ")[0].replace(":",""), path))
-
-    entryUrl = tk.Entry(window)
-    entryUrl.grid(row=1, column=1, sticky="w", pady=10, ipadx=100)
-    entryUrl.insert(0, "SAVEDATA")
-
-    labelgame = tk.Label(window, text="Zadajte meno Hry: ")
-    labelgame.grid(row=3, column=0, sticky="w", padx=10, pady=10)
-
-    entrygame = tk.Entry(window)
-    entrygame.bind("<Return>", lambda event: Database_finder(entrygame.get(), outputList), outputList.focus_set() )
-    entrygame.grid(row=3, column=1, sticky="w", pady=10, ipadx=100)
-    if args.game_ID:
-        entrygame.insert(0, Database_lookup(args.game_ID, "games")[1])
-    Database_finder(entrygame.get(), outputList)
-    
-    button = tk.Button(window, text="Build Database", command=lambda: build_databaze(entryUrl.get()))
-    button.grid(row=1, column=2, columnspan=2, pady=10, padx=10)
-
-    find = tk.Button(window, text="Find Game", command=lambda: Database_finder(entrygame.get(), outputList))
-    find.grid(row=3, column=2, columnspan=2, pady=10, padx=10)
+        output_list.insert(tk.END, f"{row[0]}: {row[1]} [{row[2]}]")
 
 
-    dowload = tk.Button(window, text="Copy This save", command=lambda: Copy(outputList.get(tk.ACTIVE).split(" ")[0].replace(":",""), path))
-    dowload.grid(row=4, column=2, columnspan=2, pady=10, padx=10)
+def game_name(db_id):
+    with connect() as conn:
+        row = conn.execute("SELECT Name FROM games WHERE ID=?", (db_id,)).fetchone()
+    return row[0] if row else ""
 
-    DropDatabase = tk.Button(window, text="Drop Database", command=lambda: drop_database())
-    DropDatabase.grid(row=1, column=4, pady=10, padx=10)
 
-    return True
+class App:
+    def __init__(self, root, sd_path, game_id):
+        self.root = root
+        # psp-manager passes .../PSP/GAME/; saves live next to it in PSP/SAVEDATA/
+        self.path = os.path.join(os.path.dirname(os.path.normpath(sd_path)), "SAVEDATA", "") if sd_path else ""
 
-def update():
-    global state  
-    Taskstr.set(f"Currently doing: {state.get()}")
+        root.title("PSP Save Game Manager")
+        root.geometry("840x460+400+200")
+        root.resizable(width=True, height=True)
+        root.minsize(700, 400)
+        # let the save list and entry column grow with the window
+        root.columnconfigure(1, weight=1)
+        root.rowconfigure(23, weight=1)
+        set_icon(root)
 
-    # Schedule the next update
-    root.after(750, update)  # Update every 750 ms
+        path_text = tk.Text(root, height=1, width=max(len(self.path), 20))
+        path_text.grid(row=0, column=0, sticky="w", padx=10, pady=10)
+        path_text.insert(tk.END, self.path or "No SD card path")
+        path_text.config(state="disabled")
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--path", help="Path to PSP sd card")
-#args.path
-parser.add_argument("--game_ID", help="Game ID")
-#args.game_ID
-args = parser.parse_args()
-global root
-root = tk.Tk()
-setWindowProperties(root)
-    
-# Create a StringVar
-labelState = tk.StringVar()
-labelState.set(f"Database State: {table_exists()}")
+        self.db_state = tk.StringVar(value=db_state_text("saves"))
+        tk.Label(root, textvariable=self.db_state).grid(row=0, column=1, sticky="w", padx=10, pady=10)
 
-# Associate the StringVar with the label
-label = tk.Label(root, textvariable=labelState)
-label.grid(row=0, column=1, sticky="w", padx=10, pady=10)
+        tk.Label(root, text="Zadajte nazov zlozky: ").grid(row=1, column=0, sticky="w", padx=10, pady=10)
+        entry_folder = tk.Entry(root)
+        entry_folder.grid(row=1, column=1, sticky="ew", pady=10)
+        entry_folder.insert(0, "SAVEDATA")
 
-global state
-state = tk.StringVar()
-state.set("Waiting for input")
-Taskstr = tk.StringVar()
-Taskstr.set(f"Currently doing: {state}")
-labelTask = tk.Label(root, textvariable=Taskstr)
-labelTask.grid(row=4, column=4, sticky="w", padx=10, pady=10)
-update()
-root.mainloop()
+        tk.Label(root, text="Zadajte meno Hry: ").grid(row=3, column=0, sticky="w", padx=10, pady=10)
+        entry_game = tk.Entry(root)
+        entry_game.grid(row=3, column=1, sticky="ew", pady=10)
+        if game_id:
+            entry_game.insert(0, game_name(game_id))
+
+        self.output_list = tk.Listbox(root, width=0, height=20)
+        self.output_list.grid(row=4, column=0, columnspan=2, rowspan=20, sticky="nsew",
+                              padx=10, pady=(0, 10))
+        self.output_list.bind("<Return>", lambda e: self.copy())
+
+        def search(_event=None):
+            find_saves(entry_game.get(), self.output_list)
+            self.output_list.focus_set()
+        entry_game.bind("<Return>", search)
+
+        tk.Button(root, text="Build Database", command=lambda: self.build(entry_folder.get())
+                  ).grid(row=1, column=2, columnspan=2, pady=10, padx=10)
+        tk.Button(root, text="Drop Database", command=self.drop
+                  ).grid(row=1, column=4, pady=10, padx=10)
+        tk.Button(root, text="Find Game", command=search
+                  ).grid(row=3, column=2, columnspan=2, pady=10, padx=10)
+        tk.Button(root, text="Copy This save", command=self.copy
+                  ).grid(row=4, column=2, columnspan=2, pady=10, padx=10)
+
+        self.state = tk.StringVar(value="Currently doing: Waiting for input")
+        tk.Label(root, textvariable=self.state).grid(row=4, column=4, sticky="w", padx=10, pady=10)
+
+        find_saves(entry_game.get(), self.output_list)
+
+    def set_state(self, text):
+        self.state.set(f"Currently doing: {text}")
+
+    def build(self, folder):
+        try:
+            self.set_state(build_database(folder))
+        except OSError as e:
+            self.set_state(f"Error: {e}")
+        self.db_state.set(db_state_text("saves"))
+
+    def drop(self):
+        drop_table("saves")
+        self.db_state.set(db_state_text("saves"))
+
+    def copy(self):
+        db_id = selected_id(self.output_list)
+        if db_id is None:
+            self.set_state("No save selected")
+            return
+        with connect() as conn:
+            row = conn.execute("SELECT Folder_Name FROM saves WHERE ID=?", (db_id,)).fetchone()
+        if not row:
+            self.set_state("No save selected")
+            return
+        folder = row[0]
+        source = os.path.join(SAVEDATA_DIR, folder)
+        if not os.path.isdir(source):
+            self.set_state(f"{folder} not found in local SAVEDATA")
+            return
+        if not self.path or not os.path.isdir(self.path):
+            self.set_state(f"SD card path not found: {self.path}")
+            return
+
+        self.set_state("Copying")
+        run_in_background(
+            self.root,
+            lambda _report: shutil.copytree(source, os.path.join(self.path, folder), dirs_exist_ok=True),
+            lambda *a: None,
+            lambda e: self.set_state(f"Error: {e}" if e else f"Done: {folder}"))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--path", help="Path to the PSP/GAME folder on the SD card")
+    parser.add_argument("--game_ID", type=int, help="Database ID of the game to preselect")
+    args = parser.parse_args()
+
+    root = tk.Tk()
+    App(root, args.path, args.game_ID)
+    root.mainloop()
