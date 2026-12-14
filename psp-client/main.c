@@ -47,6 +47,7 @@ PSP_HEAP_SIZE_KB(-1024);
 /* ------------------------------------------------------------------ config */
 
 static char cfg_server[128] = "192.168.1.10";
+static char cfg_host[128] = "";          /* Host header, if different from server */
 static int cfg_port = 8080;
 static char cfg_password[128] = "";
 static int cfg_profile = 0;              /* 0 = ask */
@@ -79,6 +80,8 @@ static int load_config(void)
         trim(key);
         if (!strcmp(key, "server"))
             snprintf(cfg_server, sizeof cfg_server, "%s", val);
+        else if (!strcmp(key, "host"))
+            snprintf(cfg_host, sizeof cfg_host, "%s", val);
         else if (!strcmp(key, "port"))
             cfg_port = atoi(val);
         else if (!strcmp(key, "password"))
@@ -355,7 +358,7 @@ static int http_get(Http *h, const char *path, long long offset)
         snprintf(range, sizeof range, "Range: bytes=%lld-\r\n", offset);
     int n = snprintf(req, sizeof req,
                      "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: PSPDownloader/1.0\r\n%s%s\r\n",
-                     path, cfg_server, auth, range);
+                     path, cfg_host[0] ? cfg_host : cfg_server, auth, range);
     if (n >= (int)sizeof req || send(h->fd, req, n, 0) != n)
         goto fail;
 

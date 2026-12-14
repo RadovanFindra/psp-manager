@@ -1,0 +1,23 @@
+# PSP Manager behind Caddy. Replace psp.example.com with your domain and
+# 192.168.10.4:8095 with the machine/port where webserver.py runs:
+#   python webserver.py --port 8095 --password SECRET
+
+# Browsers: HTTPS from anywhere (password-protected by webserver.py).
+psp.example.com {
+	reverse_proxy 192.168.10.4:8095
+}
+
+# PSP: it cannot do modern HTTPS, so /psp/* is served over plain HTTP,
+# but only to clients on your LAN. Everything else goes to HTTPS.
+http://psp.example.com {
+	@psp_lan {
+		path /psp/*
+		remote_ip private_ranges
+	}
+	handle @psp_lan {
+		reverse_proxy 192.168.10.4:8095
+	}
+	handle {
+		redir https://{host}{uri} 308
+	}
+}

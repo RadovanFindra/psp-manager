@@ -1,8 +1,13 @@
 # PSP Downloader settings. Lines starting with # are ignored.
 
-# IP address (or name) of the PC running webserver.py, and its port
-server=192.168.10.4
-port=8080
+# Address of the server: the domain behind Caddy, or an IP address.
+# The PSP cannot use HTTPS, so this is always plain HTTP.
+server=psp.example.com
+port=80
+
+# Only if the domain does not resolve from your LAN: put Caddy's LAN IP in
+# server= above and the domain here, so Caddy still knows which site it is.
+host=
 
 # same as --password / PSP_MANAGER_PASSWORD on the server, empty if none
 password=
