@@ -1,0 +1,14 @@
+# PSP Downloader settings. Lines starting with # are ignored.
+
+# IP address (or name) of the PC running webserver.py, and its port
+server=192.168.10.4
+port=8080
+
+# same as --password / PSP_MANAGER_PASSWORD on the server, empty if none
+password=
+
+# Wi-Fi profile number from Settings > Network Settings (0 = ask if several)
+profile=0
+
+# ms0: = Memory Stick, ef0: = PSP Go internal storage
+root=ms0:

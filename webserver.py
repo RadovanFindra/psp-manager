@@ -106,6 +106,42 @@ def installed_games(games_dir):
     return games
 
 
+def safe_game_path(games_dir, rel):
+    """Absolute path of rel inside games_dir, or None if it escapes or is hidden/partial."""
+    parts = rel.split("/")
+    if not rel or any(p in ("", ".", "..") or p.startswith(".") for p in parts) \
+            or parts[0].endswith(".part"):
+        return None
+    path = os.path.realpath(os.path.join(games_dir, *parts))
+    root = os.path.realpath(games_dir)
+    return path if path.startswith(root + os.sep) else None
+
+
+def psp_file_list(games_dir, folder):
+    """[(relative path with '/', bytes)] of every file in one game folder, or None."""
+    src = safe_game_path(games_dir, folder)
+    if not src or "/" in folder or not os.path.isdir(src):
+        return None
+    files = []
+    for dirpath, dirnames, filenames in os.walk(src):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            files.append((os.path.relpath(full, src).replace(os.sep, "/"), os.path.getsize(full)))
+    return files
+
+
+def psp_game_list(games_dir):
+    """[(folder, total bytes)] of finished games, for the PSP client."""
+    games = []
+    if os.path.isdir(games_dir):
+        for folder in sorted(os.listdir(games_dir)):
+            files = psp_file_list(games_dir, folder)
+            if files and any(rel == "EBOOT.PBP" for rel, _ in files):
+                games.append((folder, sum(size for _, size in files)))
+    return games
+
+
 def search_games(query, games_dir):
     if not table_exists("games"):
         return []
@@ -185,6 +221,15 @@ def make_handler(queue, games_dir, password):
                     "installed": installed_games(games_dir),
                     "free_gb": round(usage.free / 2**30, 1),
                 })
+            elif url.path == "/psp/games":
+                self.send_text("".join(f"{f}\t{size}\n" for f, size in psp_game_list(games_dir)))
+            elif url.path.startswith("/psp/files/"):
+                files = psp_file_list(games_dir, urllib.parse.unquote(url.path[len("/psp/files/"):]))
+                if files is None:
+                    return self.send_error(404)
+                self.send_text("".join(f"{rel}\t{size}\n" for rel, size in files))
+            elif url.path.startswith("/psp/file/"):
+                self.send_file(urllib.parse.unquote(url.path[len("/psp/file/"):]))
             elif url.path.startswith("/download/"):
                 self.send_zip(urllib.parse.unquote(url.path[len("/download/"):]))
             else:
@@ -215,6 +260,43 @@ def make_handler(queue, games_dir, password):
                 self.send_json({"message": "Database dropped"})
             else:
                 self.send_error(404)
+
+        def send_text(self, text):
+            body = text.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def send_file(self, rel):
+            """One game file for the PSP client; supports "Range: bytes=N-" for resume."""
+            path = safe_game_path(games_dir, rel)
+            if not path or not os.path.isfile(path):
+                return self.send_error(404)
+            size = os.path.getsize(path)
+            start = 0
+            rng = self.headers.get("Range", "")
+            if rng.startswith("bytes=") and rng[6:].rstrip("-").isdigit():
+                start = int(rng[6:].rstrip("-"))
+                if start >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size - start))
+            self.end_headers()
+            with open(path, "rb") as f:
+                f.seek(start)
+                try:
+                    shutil.copyfileobj(f, self.wfile, 256 * 1024)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # PSP cancelled or lost Wi-Fi; it resumes later
 
         def send_zip(self, folder):
             # only plain folder names inside games_dir
