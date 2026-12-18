@@ -11,7 +11,12 @@ import base64
 import collections
 import hmac
 import json
+import logging
 import os
+import socket
+import struct
+import time
+import zlib
 import shutil
 import threading
 import traceback
@@ -24,6 +29,17 @@ from installer import (build_database, cleanup_work_dir, game_info, game_lists,
                        install_game, is_installed)
 
 WORK_DIR = os.path.join(BASE_DIR, ".work")
+PSP_SERVER_LOG = os.path.join(BASE_DIR, "psp-server.log")   # every /psp request
+PSP_CLIENT_LOG = os.path.join(BASE_DIR, "psp-client.log")   # logs uploaded by the PSP app
+
+psp_log = logging.getLogger("psp")
+psp_log.setLevel(logging.INFO)
+psp_log.propagate = False
+for _h in (logging.FileHandler(PSP_SERVER_LOG), logging.StreamHandler()):
+    _h.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    psp_log.addHandler(_h)
+
+SPEEDTEST_MAX = 64 * 2**20
 
 
 class DownloadQueue:
@@ -131,15 +147,174 @@ def psp_file_list(games_dir, folder):
     return files
 
 
-def psp_game_list(games_dir):
-    """[(folder, total bytes)] of finished games, for the PSP client."""
-    games = []
-    if os.path.isdir(games_dir):
-        for folder in sorted(os.listdir(games_dir)):
-            files = psp_file_list(games_dir, folder)
-            if files and any(rel == "EBOOT.PBP" for rel, _ in files):
-                games.append((folder, sum(size for _, size in files)))
+_psp_cache = {}            # folder -> (stat key, total bytes or None if not a finished game)
+_psp_snapshot = []         # last full list, so the PSP's later pages match its first one
+_psp_lock = threading.Lock()
+
+
+def _folder_key(path):
+    """Changes when a game folder is added/renamed or its EBOOT.PBP is rewritten."""
+    st = os.stat(path)
+    try:
+        eb = os.stat(os.path.join(path, "EBOOT.PBP"))
+        return st.st_mtime_ns, eb.st_mtime_ns, eb.st_size
+    except OSError:
+        return st.st_mtime_ns, None, None
+
+
+def psp_game_list(games_dir, refresh=False):
+    """[(folder, total bytes)] of finished games, for the PSP client.
+
+    Walking every file of every game is slow, so sizes are cached per folder
+    and only new or changed folders are walked again."""
+    games, seen = [], set()
+    with _psp_lock:
+        if refresh:
+            _psp_cache.clear()
+        if os.path.isdir(games_dir):
+            for entry in sorted(os.scandir(games_dir), key=lambda e: e.name):
+                if not entry.is_dir() or not safe_game_path(games_dir, entry.name):
+                    continue
+                try:
+                    key = _folder_key(entry.path)
+                except OSError:
+                    continue
+                seen.add(entry.name)
+                cached = _psp_cache.get(entry.name)
+                if not cached or cached[0] != key:
+                    files = psp_file_list(games_dir, entry.name)
+                    size = (sum(size for _, size in files)
+                            if files and any(rel == "EBOOT.PBP" for rel, _ in files) else None)
+                    cached = _psp_cache[entry.name] = (key, size)
+                if cached[1] is not None:
+                    games.append((entry.name, cached[1]))
+        for name in set(_psp_cache) - seen:
+            del _psp_cache[name]
+        _psp_snapshot[:] = games
     return games
+
+
+ICON_W, ICON_H = 144, 80   # XMB icon size; the PSP gets raw RGBA in this size
+_icon_cache = {}           # (folder, stat key) -> RGBA bytes or None
+_icon_lock = threading.Lock()
+
+
+def _png_rgba(png):
+    """Decode a non-interlaced 8-bit PNG (gray, RGB, palette, gray+alpha, RGBA)
+    to (width, height, RGBA bytes). Plain Python: ICON0 images are tiny."""
+    if png[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    pos, idat, palette, trns = 8, [], None, None
+    while pos + 8 <= len(png):
+        length, kind = struct.unpack(">I4s", png[pos:pos + 8])
+        data = png[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            w, h, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", data)
+        elif kind == b"PLTE":
+            palette = data
+        elif kind == b"tRNS":
+            trns = data
+        elif kind == b"IDAT":
+            idat.append(data)
+        elif kind == b"IEND":
+            break
+    if depth != 8 or interlace:
+        raise ValueError(f"unsupported PNG (depth {depth}, interlace {interlace})")
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype]
+    raw = zlib.decompress(b"".join(idat))
+    stride = w * channels
+    out, prev = bytearray(), bytearray(stride)
+    for y in range(h):
+        ftype = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - channels] if i >= channels else 0
+            b = prev[i]
+            c = prev[i - channels] if i >= channels else 0
+            if ftype == 1:
+                line[i] = (line[i] + a) & 255
+            elif ftype == 2:
+                line[i] = (line[i] + b) & 255
+            elif ftype == 3:
+                line[i] = (line[i] + ((a + b) >> 1)) & 255
+            elif ftype == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        out += line
+        prev = line
+    rgba = bytearray(w * h * 4)
+    for i in range(w * h):
+        px = out[i * channels:(i + 1) * channels]
+        if ctype == 6:
+            rgba[i * 4:i * 4 + 4] = px
+        elif ctype == 2:
+            rgba[i * 4:i * 4 + 4] = bytes(px) + b"\xff"
+        elif ctype == 3:
+            k = px[0]
+            alpha = trns[k] if trns and k < len(trns) else 255
+            rgba[i * 4:i * 4 + 4] = palette[k * 3:k * 3 + 3] + bytes([alpha])
+        elif ctype == 0:
+            rgba[i * 4:i * 4 + 4] = bytes([px[0]] * 3) + b"\xff"
+        else:  # 4: gray + alpha
+            rgba[i * 4:i * 4 + 4] = bytes([px[0]] * 3) + bytes([px[1]])
+    return w, h, bytes(rgba)
+
+
+def _resize_rgba(w, h, rgba, nw, nh):
+    """Nearest-neighbour resize; ICON0 is normally already 144x80."""
+    if (w, h) == (nw, nh):
+        return rgba
+    out = bytearray(nw * nh * 4)
+    for y in range(nh):
+        sy = y * h // nh
+        for x in range(nw):
+            sx = x * w // nw
+            out[(y * nw + x) * 4:(y * nw + x) * 4 + 4] = rgba[(sy * w + sx) * 4:(sy * w + sx) * 4 + 4]
+    return bytes(out)
+
+
+def psp_icon(games_dir, folder):
+    """ICON0.PNG of a game's EBOOT.PBP as ICON_W x ICON_H RGBA, or None."""
+    src = safe_game_path(games_dir, folder)
+    if not src or "/" in folder:
+        return None
+    eboot = os.path.join(src, "EBOOT.PBP")
+    try:
+        st = os.stat(eboot)
+    except OSError:
+        return None
+    key = (folder, st.st_mtime_ns, st.st_size)
+    with _icon_lock:
+        if key in _icon_cache:
+            return _icon_cache[key]
+    icon = None
+    try:
+        with open(eboot, "rb") as f:
+            head = f.read(40)
+            if head[:4] == b"\0PBP":
+                offsets = struct.unpack("<8I", head[8:40])   # sfo, icon0, icon1, ...
+                if offsets[2] > offsets[1]:
+                    f.seek(offsets[1])
+                    w, h, rgba = _png_rgba(f.read(offsets[2] - offsets[1]))
+                    icon = _resize_rgba(w, h, rgba, ICON_W, ICON_H)
+    except (OSError, ValueError, KeyError, zlib.error, struct.error) as e:
+        psp_log.info(f"icon {folder}: {type(e).__name__}: {e}")
+    with _icon_lock:
+        if len(_icon_cache) > 2000:
+            _icon_cache.clear()
+        _icon_cache[key] = icon
+    return icon
+
+
+def psp_game_page(games_dir, start, count, refresh=False):
+    """(total, [(folder, bytes)]) for one page. Page 0 rescans; later pages
+    come from the same snapshot so the list cannot shift while paging."""
+    if start == 0 or not _psp_snapshot:
+        psp_game_list(games_dir, refresh)
+    with _psp_lock:
+        return len(_psp_snapshot), _psp_snapshot[start:start + count]
 
 
 def search_games(query, games_dir):
@@ -161,8 +336,32 @@ def all_game_ids():
 
 def make_handler(queue, games_dir, password):
     class Handler(BaseHTTPRequestHandler):
+        timeout = 120  # a vanished PSP must not hold a thread forever
+
         def log_message(self, fmt, *args):
             pass  # status polling would flood the log
+
+        def client(self):
+            """Real client address; behind Caddy it is in X-Forwarded-For."""
+            fwd = self.headers.get("X-Forwarded-For", "")
+            return fwd.split(",")[0].strip() if fwd else self.client_address[0]
+
+        def plog(self, status, sent=None, total=None, start=None, note=""):
+            """One line per /psp request in psp-server.log."""
+            parts = [self.client(), self.command, urllib.parse.unquote(self.path), str(status)]
+            rng = self.headers.get("Range")
+            if rng:
+                parts.append(rng)
+            if sent is not None:
+                parts.append(f"sent={sent}" + (f"/{total}" if total is not None else ""))
+            if start is not None:
+                secs = time.monotonic() - start
+                parts.append(f"{secs:.1f}s")
+                if sent and secs > 0:
+                    parts.append(f"{sent / secs / 1024:.0f}KB/s")
+            if note:
+                parts.append(note)
+            psp_log.info(" ".join(parts))
 
         # ----- helpers -----
         def authorized(self):
@@ -192,6 +391,8 @@ def make_handler(queue, games_dir, password):
         def guard(self):
             if self.authorized():
                 return True
+            if self.path.startswith("/psp/"):
+                self.plog(401, note="wrong or missing password")
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="PSP Manager"')
             self.end_headers()
@@ -221,13 +422,41 @@ def make_handler(queue, games_dir, password):
                     "installed": installed_games(games_dir),
                     "free_gb": round(usage.free / 2**30, 1),
                 })
+            elif url.path == "/psp/speedtest":
+                self.send_speedtest(params)
             elif url.path == "/psp/games":
-                self.send_text("".join(f"{f}\t{size}\n" for f, size in psp_game_list(games_dir)))
+                refresh = params.get("refresh", ["0"])[0] == "1"
+                if "start" in params:          # paged: "#total\t<n>" line, then the page
+                    try:
+                        start = max(0, int(params["start"][0]))
+                        count = max(1, min(1000, int(params.get("count", ["100"])[0])))
+                    except ValueError:
+                        return self.send_error(400)
+                    t0 = time.monotonic()
+                    total, page = psp_game_page(games_dir, start, count, refresh)
+                    self.send_text(f"#total\t{total}\n" + "".join(f"{f}\t{size}\n" for f, size in page))
+                    self.plog(200, start=t0, note=f"{len(page)} of {total} games")
+                else:
+                    games = psp_game_list(games_dir, refresh)
+                    self.send_text("".join(f"{f}\t{size}\n" for f, size in games))
+                    self.plog(200, note=f"{len(games)} games")
+            elif url.path.startswith("/psp/icon/"):
+                icon = psp_icon(games_dir, urllib.parse.unquote(url.path[len("/psp/icon/"):]))
+                if icon is None:
+                    return self.send_error(404)   # not logged: games without icons are normal
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(icon)))
+                self.send_header("X-Icon-Size", f"{ICON_W}x{ICON_H}")
+                self.end_headers()
+                self.wfile.write(icon)
             elif url.path.startswith("/psp/files/"):
                 files = psp_file_list(games_dir, urllib.parse.unquote(url.path[len("/psp/files/"):]))
                 if files is None:
+                    self.plog(404)
                     return self.send_error(404)
                 self.send_text("".join(f"{rel}\t{size}\n" for rel, size in files))
+                self.plog(200, note=f"{len(files)} files")
             elif url.path.startswith("/psp/file/"):
                 self.send_file(urllib.parse.unquote(url.path[len("/psp/file/"):]))
             elif url.path.startswith("/download/"):
@@ -238,6 +467,8 @@ def make_handler(queue, games_dir, password):
         def do_POST(self):
             if not self.guard():
                 return
+            if self.path == "/psp/log":
+                return self.receive_psp_log()
             try:
                 data = self.read_json()
             except ValueError:
@@ -270,33 +501,87 @@ def make_handler(queue, games_dir, password):
             self.wfile.write(body)
 
         def send_file(self, rel):
-            """One game file for the PSP client; supports "Range: bytes=N-" for resume."""
+            """One game file for the PSP client. Supports "Range: bytes=N-" and
+            "bytes=N-M" (the PSP fetches big files in pieces)."""
+            t0 = time.monotonic()
             path = safe_game_path(games_dir, rel)
             if not path or not os.path.isfile(path):
+                self.plog(404)
                 return self.send_error(404)
             size = os.path.getsize(path)
-            start = 0
+            start, end = 0, size - 1
             rng = self.headers.get("Range", "")
-            if rng.startswith("bytes=") and rng[6:].rstrip("-").isdigit():
-                start = int(rng[6:].rstrip("-"))
-                if start >= size:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.end_headers()
-                    return
-                self.send_response(206)
-                self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
-            else:
-                self.send_response(200)
+            partial = False
+            if rng.startswith("bytes="):
+                first, _, last = rng[6:].partition("-")
+                if first.isdigit() and (last == "" or last.isdigit()):
+                    start = int(first)
+                    end = min(int(last), size - 1) if last else size - 1
+                    partial = True
+                    if start >= size or start > end:
+                        self.plog(416, note=f"size={size}")
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.end_headers()
+                        return
+            count = end - start + 1
+            status = 206 if partial else 200
+            self.send_response(status)
+            if partial:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(size - start))
+            self.send_header("Content-Length", str(count))
             self.end_headers()
+            sent, note = 0, ""
             with open(path, "rb") as f:
-                f.seek(start)
                 try:
-                    shutil.copyfileobj(f, self.wfile, 256 * 1024)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass  # PSP cancelled or lost Wi-Fi; it resumes later
+                    self.wfile.flush()
+                    while sent < count:
+                        # sendfile: the kernel copies file -> socket, no Python loop
+                        n = self.connection.sendfile(f, offset=start + sent, count=min(256 * 1024, count - sent))
+                        if n <= 0:
+                            break
+                        sent += n
+                except (OSError, socket.timeout) as e:
+                    note = f"ERROR {type(e).__name__}: {e}"   # PSP cancelled or lost Wi-Fi
+            self.plog(status, sent, count, t0, note or ("ok" if sent == count else "short"))
+
+        def send_speedtest(self, params):
+            """N bytes from memory: tests the network without the disk."""
+            t0 = time.monotonic()
+            try:
+                total = max(0, min(SPEEDTEST_MAX, int(params.get("bytes", [str(8 * 2**20)])[0])))
+            except ValueError:
+                return self.send_error(400)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(total))
+            self.end_headers()
+            block, sent, note = bytes(64 * 1024), 0, "ok"
+            try:
+                while sent < total:
+                    n = min(len(block), total - sent)
+                    self.wfile.write(block[:n])
+                    sent += n
+                self.wfile.flush()
+            except (OSError, socket.timeout) as e:
+                note = f"ERROR {type(e).__name__}: {e}"
+            self.plog(200, sent, total, t0, note)
+
+        def receive_psp_log(self):
+            """The PSP app uploads its log lines; append them to psp-client.log."""
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            if length > 2**20:
+                self.plog(413)
+                return self.send_error(413)
+            body = self.rfile.read(length).decode("utf-8", "replace")
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            with open(PSP_CLIENT_LOG, "a", encoding="utf-8") as f:
+                f.write(f"=== {stamp} from {self.client()} ===\n{body}")
+                if body and not body.endswith("\n"):
+                    f.write("\n")
+            self.plog(200, note=f"log {body.count(chr(10))} lines")
+            self.send_text("ok\n")
 
         def send_zip(self, folder):
             # only plain folder names inside games_dir

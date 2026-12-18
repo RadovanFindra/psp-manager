@@ -1,0 +1,34 @@
+# PSP Downloader settings. Lines starting with # are ignored.
+
+# Address of the server: the domain behind Caddy, or an IP address.
+# The PSP cannot use HTTPS, so this is always plain HTTP.
+server=psp.example.com
+port=80
+
+# Only if the domain does not resolve from your LAN: put Caddy's LAN IP in
+# server= above and the domain here, so Caddy still knows which site it is.
+host=
+
+# same as --password / PSP_MANAGER_PASSWORD on the server, empty if none
+password=
+
+# How to go online: ask (choose at every start), wifi, or usb
+# (usb = through a PC running usbproxy.py, see README.md)
+mode=ask
+
+# Wi-Fi profile number from Settings > Network Settings (0 = ask if several)
+profile=0
+
+# ms0: = Memory Stick, ef0: = PSP Go internal storage
+root=ms0:
+
+# Default download folder inside PSP/GAME, e.g. dest=PSP_GAMES (empty = PSP/GAME).
+# The app asks on every download and remembers the last choice in lastdest.txt.
+dest=
+
+# Network tuning (try values with START > Network speed test, then download).
+# netpool: KB of memory for the PSP network stack (128 was too small: stalls).
+# rcvbuf: KB receive buffer per connection, 0 = PSP default. Try 32 or 64;
+# keep netpool at least 4x rcvbuf. If downloads stall again, go back to 0.
+netpool=512
+rcvbuf=0

@@ -260,3 +260,7 @@ temp/
 SAVEDATA/
 GAMES/
 .work/
+
+# PSP Manager logs
+psp-server.log
+psp-client.log

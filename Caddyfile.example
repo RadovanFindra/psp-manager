@@ -7,17 +7,24 @@ psp.example.com {
 	reverse_proxy 192.168.10.4:8095
 }
 
-# PSP: it cannot do modern HTTPS, so /psp/* is served over plain HTTP,
-# but only to clients on your LAN. Everything else goes to HTTPS.
+# PSP: it cannot do modern HTTPS, so /psp/* is served over plain HTTP from
+# anywhere (webserver.py still asks for the password). Everything else goes
+# to HTTPS. Plain HTTP means the password and downloads are not encrypted:
+# anyone on the same network as the PSP could read them.
 http://psp.example.com {
-	@psp_lan {
-		path /psp/*
-		remote_ip private_ranges
-	}
-	handle @psp_lan {
+	handle /psp/* {
 		reverse_proxy 192.168.10.4:8095
 	}
 	handle {
 		redir https://{host}{uri} 308
 	}
 }
+
+# To allow plain HTTP only from your LAN instead, use this in the block above:
+#	@psp_lan {
+#		path /psp/*
+#		remote_ip private_ranges
+#	}
+#	handle @psp_lan {
+#		reverse_proxy 192.168.10.4:8095
+#	}

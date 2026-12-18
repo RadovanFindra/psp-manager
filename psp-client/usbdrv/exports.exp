@@ -1,0 +1,19 @@
+# Exports of pspdl_usb.prx
+PSP_BEGIN_EXPORTS
+
+PSP_EXPORT_START(syslib, 0, 0x8000)
+PSP_EXPORT_FUNC(module_start)
+PSP_EXPORT_FUNC(module_stop)
+PSP_EXPORT_VAR(module_info)
+PSP_EXPORT_END
+
+# 0x4001: callable from user mode (the app) as syscalls
+PSP_EXPORT_START(PspdlUsb, 0, 0x4001)
+PSP_EXPORT_FUNC(pdusbStart)
+PSP_EXPORT_FUNC(pdusbStop)
+PSP_EXPORT_FUNC(pdusbState)
+PSP_EXPORT_FUNC(pdusbRead)
+PSP_EXPORT_FUNC(pdusbWrite)
+PSP_EXPORT_END
+
+PSP_END_EXPORTS
