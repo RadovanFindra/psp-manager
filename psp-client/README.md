@@ -58,8 +58,25 @@ rescans), `/psp/files/<folder>`, `/psp/file/<folder>/<path>` (supports `Range`),
 
 UP/DOWN move (hold to scroll) · LEFT/RIGHT page · L/R tabs (All / Not installed /
 Installed) · X download (marked or current) · [] mark · SELECT search ·
-START menu (sort, download folder, speed test, log) · O clear search / cancel
+START menu (saves, sort, download folder, speed test, log) · O clear search / cancel
 download · /\ reload
+
+## Saves
+
+START menu > **Saves** opens the save manager (L/R switch tabs):
+
+- **On this PSP**: your saves in `PSP/SAVEDATA`. X backs up the current (or
+  marked, []) save to the server, /\ backs up all. Every change is kept as a
+  new version on the server (30 per save); unchanged saves are not stored again.
+  Green = has a backup.
+- **Backups**: X restores a backup; with several versions it asks which one.
+- **100% saves**: saves uploaded as ZIP on the server's web page (section
+  "Savy"), e.g. 100% saves from GameFAQs. X copies one to the PSP.
+
+Before a save on the PSP is replaced it is backed up first, so nothing is lost.
+On the server everything is in `SAVES/` (`--saves-dir`): `backups/<SAVEDIR>/<date>/`
+and `library/`. The web page also has ZIP downloads and "find a save" links
+(GameFAQs, web search) for each game.
 
 ## Logs
 

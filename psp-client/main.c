@@ -2256,8 +2256,8 @@ static void icons_clear(void)
         icons[i].key = NULL;
 }
 
-/* Fetch the icon of a game unless it is cached. Blocks for one small request. */
-static Icon *icon_fetch(const char *folder)
+/* Fetch an icon (url_prefix + key) unless it is cached. Blocks for one small request. */
+static Icon *icon_fetch_url(const char *folder, const char *url_prefix)
 {
     Icon *ic = icon_find(folder);
     if (ic || icons_disabled || now_us() < icons_off_until)
@@ -2274,7 +2274,7 @@ static Icon *icon_fetch(const char *folder)
     char enc[600], path[640];
     Http h;
     url_encode(folder, enc, sizeof enc);
-    snprintf(path, sizeof path, "/psp/icon/%s", enc);
+    snprintf(path, sizeof path, "%s%s", url_prefix, enc);
     if (http_open(&h, "GET", path, 0, -1, NULL, 0) < 0) {
         icons_off_until = now_us() + 15 * 1000 * 1000;
         return NULL;
@@ -2314,6 +2314,11 @@ static Icon *icon_fetch(const char *folder)
     slot->key = folder;
     slot->used = ++icon_clock;
     return slot;
+}
+
+static Icon *icon_fetch(const char *folder)
+{
+    return icon_fetch_url(folder, "/psp/icon/");
 }
 
 static void draw_icon(Icon *ic, const char *name, int x, int y)
@@ -2375,6 +2380,10 @@ typedef struct {
     int hist_n;
     u64 hist_t;
     long long hist_bytes;
+    const char *url_prefix;        /* default "/psp/file/" (saves: "/psp/saves/file/") */
+    const char *title;             /* shown instead of the name from folder */
+    const char *icon_key;          /* icon cache key, default folder */
+    int overwrite;                 /* replace existing files even if the size matches */
 } Progress;
 
 static void draw_progress_screen(void *ctx)
@@ -2390,10 +2399,15 @@ static void draw_progress_screen(void *ctx)
         pct = 100;
 
     top_bar("Downloading");
-    split_name(p->folder, name, sizeof name, id);
+    if (p->title) {
+        snprintf(name, sizeof name, "%s", p->title);
+        id[0] = 0;
+    } else {
+        split_name(p->folder, name, sizeof name, id);
+    }
     card(10, 36, SCR_W - 20, 208);
 
-    draw_icon(icon_find(p->folder), name, 24, 50);
+    draw_icon(icon_find(p->icon_key ? p->icon_key : p->folder), name, 24, 50);
     int x = 182;
     if (p->count > 1)
         textf(FONT_SMALL, x, 46, CYAN, "GAME %d OF %d", p->index, p->count);
@@ -2593,7 +2607,9 @@ static int download_file(Progress *p, const char *rel, long long size)
     snprintf(dest, sizeof dest, "%s/%s/%s", p->base, p->local, rel);
     snprintf(part, sizeof part, "%s.part", dest);
 
-    if (file_size(dest) == size) {
+    if (p->overwrite) {
+        sceIoRemove(part);                      /* never resume another version's file */
+    } else if (file_size(dest) == size) {
         lg("%s: already complete", rel);
         p->files_done += size;
         return DL_OK;
@@ -2609,7 +2625,7 @@ static int download_file(Progress *p, const char *rel, long long size)
 
     snprintf(tmp, sizeof tmp, "%s/%s", p->folder, rel);
     url_encode(tmp, enc, sizeof enc);
-    snprintf(url, sizeof url, "/psp/file/%s", enc);
+    snprintf(url, sizeof url, "%s%s", p->url_prefix ? p->url_prefix : "/psp/file/", enc);
 
     int failures = 0;
     p->note[0] = 0;
@@ -3095,12 +3111,760 @@ static void speed_test(void)
 enum { ACT_NONE, ACT_RELOAD };
 
 /* START menu; returns ACT_RELOAD when the list must be fetched again. */
+/* ------------------------------------------------------------------ saves */
+
+/*
+ * Save manager: back up <root>/PSP/SAVEDATA/<dir> to the server (each change
+ * is kept as a new version there), restore any version, and copy saves from
+ * the server's library (e.g. 100% saves uploaded on the web page).
+ *
+ * Server side (webserver.py + savestore.py):
+ *   GET  /psp/saves/list                 B|L \t path \t dir \t id \t versions \t stamp \t size \t title \t save title \t detail \t note
+ *   GET  /psp/saves/versions/<dir>       stamp \t size \t detail
+ *   GET  /psp/saves/files/<path>, /psp/saves/file/<path>/<file>, /psp/saves/icon/<path>
+ *   POST /psp/saves/begin/<dir> -> token, put/<token>/<file> (body), commit/<token>
+ */
+enum { SV_LOCAL, SV_BACKUP, SV_LIBRARY };
+
+typedef struct {
+    char kind;                   /* SV_* */
+    char marked, on_psp, backed_up;
+    int versions;
+    long long size;
+    char dir[48];                /* folder in PSP/SAVEDATA */
+    char game_id[12];
+    char title[80];              /* game title (PARAM.SFO TITLE) */
+    char stitle[80];             /* SAVEDATA_TITLE */
+    char detail[128];            /* SAVEDATA_DETAIL */
+    char note[84];               /* library note */
+    char stamp[24];              /* backup version / date added */
+    char path[160];              /* on the server; also the icon cache key */
+} Save;
+
+static Save *saves;
+static int save_count, save_cap;
+static int *sview, sview_count;
+static int stab = SV_LOCAL;
+
+static Save *save_add(void)
+{
+    if (save_count == save_cap) {
+        int cap = save_cap ? save_cap * 2 : 64;
+        Save *n = realloc(saves, cap * sizeof *n);
+        if (!n)
+            return NULL;
+        saves = n;
+        save_cap = cap;
+    }
+    Save *s = &saves[save_count++];
+    memset(s, 0, sizeof *s);
+    return s;
+}
+
+/* Keys of save icons point into saves[]: forget them before it changes. */
+static void save_icons_forget(void)
+{
+    for (int i = 0; i < ICON_SLOTS; i++)
+        if (icons[i].key && saves && icons[i].key >= (const char *)saves &&
+            icons[i].key < (const char *)(saves + save_cap))
+            icons[i].key = NULL;
+}
+
+/* TITLE, SAVEDATA_TITLE and SAVEDATA_DETAIL from a PARAM.SFO file. */
+static void read_sfo(const char *path, Save *s)
+{
+    static unsigned char buf[8192];
+    SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+    if (fd < 0)
+        return;
+    int n = sceIoRead(fd, buf, sizeof buf);
+    sceIoClose(fd);
+    if (n < 20 || memcmp(buf, "\0PSF", 4))
+        return;
+    u32 key_start = get32(buf + 8), data_start = get32(buf + 12), count = get32(buf + 16);
+    for (u32 i = 0; i < count && 20 + i * 16 + 16 <= (u32)n; i++) {
+        unsigned char *e = buf + 20 + i * 16;
+        u32 key = key_start + (e[0] | e[1] << 8), fmt = e[2] | e[3] << 8;
+        u32 len = get32(e + 4), off = data_start + get32(e + 12);
+        if (key >= (u32)n || off + len > (u32)n || fmt != 0x0204)
+            continue;
+        char *dst = NULL;
+        int dn = 0;
+        if (!strcmp((char *)buf + key, "TITLE")) { dst = s->title; dn = sizeof s->title; }
+        else if (!strcmp((char *)buf + key, "SAVEDATA_TITLE")) { dst = s->stitle; dn = sizeof s->stitle; }
+        else if (!strcmp((char *)buf + key, "SAVEDATA_DETAIL")) { dst = s->detail; dn = sizeof s->detail; }
+        if (!dst)
+            continue;
+        int c = len < (u32)dn - 1 ? (int)len : dn - 1;
+        memcpy(dst, buf + off, c);
+        dst[c] = 0;
+        for (char *p = dst; *p; p++)          /* one line */
+            if (*p == '\n' || *p == '\r' || *p == '\t')
+                *p = ' ';
+    }
+}
+
+static void savedata_dir(char *out, size_t n)
+{
+    snprintf(out, n, "%s/PSP/SAVEDATA", cfg_root);
+}
+
+static long long dir_size(const char *path)
+{
+    long long total = 0;
+    SceUID d = sceIoDopen(path);
+    if (d < 0)
+        return 0;
+    SceIoDirent e;
+    memset(&e, 0, sizeof e);
+    while (sceIoDread(d, &e) > 0) {
+        if (!FIO_S_ISDIR(e.d_stat.st_mode))
+            total += e.d_stat.st_size;
+        memset(&e, 0, sizeof e);
+    }
+    sceIoDclose(d);
+    return total;
+}
+
+static void scan_local_saves(void)
+{
+    char base[64], path[200];
+    savedata_dir(base, sizeof base);
+    SceUID d = sceIoDopen(base);
+    if (d < 0)
+        return;
+    SceIoDirent e;
+    memset(&e, 0, sizeof e);
+    while (sceIoDread(d, &e) > 0) {
+        if (FIO_S_ISDIR(e.d_stat.st_mode) && e.d_name[0] != '.' && strlen(e.d_name) < 48) {
+            Save *s = save_add();
+            if (!s)
+                break;
+            s->kind = SV_LOCAL;
+            s->on_psp = 1;
+            snprintf(s->dir, sizeof s->dir, "%s", e.d_name);
+            snprintf(s->game_id, sizeof s->game_id, "%.9s", e.d_name);
+            snprintf(path, sizeof path, "%s/%s", base, e.d_name);
+            s->size = dir_size(path);
+            snprintf(path, sizeof path, "%s/%s/PARAM.SFO", base, e.d_name);
+            read_sfo(path, s);
+        }
+        memset(&e, 0, sizeof e);
+    }
+    sceIoDclose(d);
+}
+
+static Save *find_save(int kind, const char *dir)
+{
+    for (int i = 0; i < save_count; i++)
+        if (saves[i].kind == kind && !strcmp(saves[i].dir, dir))
+            return &saves[i];
+    return NULL;
+}
+
+/* Split a tab-separated line in place. */
+static int split_tabs(char *line, char **f, int max)
+{
+    int n = 0;
+    f[n++] = line;
+    for (char *p = line; *p && n < max; p++)
+        if (*p == '\t') {
+            *p = 0;
+            f[n++] = p + 1;
+        }
+    return n;
+}
+
+static int cmp_save(const void *a, const void *b)
+{
+    const Save *x = &saves[*(const int *)a], *y = &saves[*(const int *)b];
+    int c = strcasecmp(x->title[0] ? x->title : x->dir, y->title[0] ? y->title : y->dir);
+    return c ? c : strcmp(x->dir, y->dir);
+}
+
+static void build_save_view(void)
+{
+    free(sview);
+    sview = malloc((save_count + 1) * sizeof *sview);
+    sview_count = 0;
+    for (int i = 0; sview && i < save_count; i++)
+        if (saves[i].kind == stab)
+            sview[sview_count++] = i;
+    if (sview)
+        qsort(sview, sview_count, sizeof *sview, cmp_save);
+}
+
+/* Local saves + the server's list. Returns 0, or -1 if the server failed. */
+static int load_saves(void)
+{
+    save_icons_forget();
+    save_count = 0;
+    scan_local_saves();
+    int status, result = 0;
+    char *list = http_text("GET", "/psp/saves/list", NULL, 0, &status);
+    if (!list || status != 200) {
+        lg("saves: list failed, HTTP %d", status);
+        result = -1;
+    } else {
+        char *save_ptr;
+        for (char *line = strtok_r(list, "\n", &save_ptr); line; line = strtok_r(NULL, "\n", &save_ptr)) {
+            char *f[11];
+            int nf = split_tabs(line, f, 11);
+            if (nf < 10 || (f[0][0] != 'B' && f[0][0] != 'L'))
+                continue;
+            Save *s = save_add();
+            if (!s)
+                break;
+            s->kind = f[0][0] == 'B' ? SV_BACKUP : SV_LIBRARY;
+            snprintf(s->path, sizeof s->path, "%s", f[1]);
+            snprintf(s->dir, sizeof s->dir, "%s", f[2]);
+            snprintf(s->game_id, sizeof s->game_id, "%s", f[3]);
+            s->versions = atoi(f[4]);
+            snprintf(s->stamp, sizeof s->stamp, "%s", f[5]);
+            s->size = atoll(f[6]);
+            snprintf(s->title, sizeof s->title, "%s", f[7]);
+            snprintf(s->stitle, sizeof s->stitle, "%s", f[8]);
+            snprintf(s->detail, sizeof s->detail, "%s", f[9]);
+            if (nf >= 11)
+                snprintf(s->note, sizeof s->note, "%s", f[10]);
+        }
+    }
+    free(list);
+    for (int i = 0; i < save_count; i++) {
+        Save *s = &saves[i];
+        if (s->kind == SV_LOCAL)
+            s->backed_up = find_save(SV_BACKUP, s->dir) != NULL;
+        else
+            s->on_psp = find_save(SV_LOCAL, s->dir) != NULL;
+    }
+    build_save_view();
+    return result;
+}
+
+/* 20261219-153000 -> 19.12.2026 15:30 */
+static void stamp_text(const char *st, char *out, size_t n)
+{
+    if (strlen(st) >= 15 && st[8] == '-')
+        snprintf(out, n, "%.2s.%.2s.%.4s %.2s:%.2s", st + 6, st + 4, st, st + 9, st + 11);
+    else
+        snprintf(out, n, "%s", st);
+}
+
+/* --- backup --- */
+
+typedef struct {
+    const char *title, *what;
+    int index, count;
+} BusyBox;
+
+static void draw_busy(void *ctx)
+{
+    BusyBox *b = ctx;
+    dim_screen(1);
+    int w = 360, h = 96, x = (SCR_W - w) / 2, y = (SCR_H - h) / 2 - 8;
+    rrect(x, y, w, h, 10, RGBA(22, 30, 52, 250));
+    rrect(x, y, w, 4, 2, ACCENT);
+    text_fit(FONT_TITLE, x + 16, y + 12, w - 60, WHITE, b->title);
+    spinner(x + w - 24, y + 24, 8, CYAN);
+    if (b->what)
+        text_fit(FONT_BODY, x + 16, y + 46, w - 32, TEXT2, b->what);
+    if (b->count > 1) {
+        progress_bar(x + 16, y + 74, w - 32, 6, 100.0 * b->index / b->count, ACCENT, CYAN);
+    }
+}
+
+/* Upload one save folder as a new backup version.
+ * 1 = saved, 0 = unchanged, -1 = error (message in err). */
+static int backup_save(const char *dir, BusyBox *box, char *err, size_t errn)
+{
+    char base[64], path[300], url[640], enc[300], fname[256];
+    int status;
+    savedata_dir(base, sizeof base);
+    snprintf(path, sizeof path, "%s/%s", base, dir);
+    lg("saves: backing up %s", dir);
+
+    url_encode(dir, enc, sizeof enc);
+    snprintf(url, sizeof url, "/psp/saves/begin/%s", enc);
+    char *token = http_text("POST", url, "", 0, &status);
+    if (!token || status != 200) {
+        snprintf(err, errn, "Server: HTTP %d", status);
+        free(token);
+        return -1;
+    }
+    trim(token);
+
+    int result = -1, files = 0;
+    SceUID d = sceIoDopen(path);
+    if (d < 0) {
+        snprintf(err, errn, "Cannot open %s", dir);
+        goto out;
+    }
+    SceIoDirent e;
+    memset(&e, 0, sizeof e);
+    while (sceIoDread(d, &e) > 0) {
+        if (FIO_S_ISDIR(e.d_stat.st_mode) || e.d_name[0] == '.') {
+            memset(&e, 0, sizeof e);
+            continue;
+        }
+        snprintf(fname, sizeof fname, "%s", e.d_name);
+        long long size = e.d_stat.st_size;
+        memset(&e, 0, sizeof e);
+        if (size > 64LL * 1024 * 1024) {
+            snprintf(err, errn, "%.60s is too big", fname);
+            sceIoDclose(d);
+            goto out;
+        }
+        if (box) {
+            box->what = fname;
+            present();
+        }
+        char *data = malloc(size > 0 ? size : 1);
+        snprintf(url, sizeof url, "%s/%s", path, fname);
+        SceUID fd = data ? sceIoOpen(url, PSP_O_RDONLY, 0) : -1;
+        int got = fd >= 0 ? sceIoRead(fd, data, size) : -1;
+        if (fd >= 0)
+            sceIoClose(fd);
+        if (got != size) {
+            free(data);
+            snprintf(err, errn, "Cannot read %.60s", fname);
+            sceIoDclose(d);
+            goto out;
+        }
+        url_encode(fname, enc, sizeof enc);
+        snprintf(url, sizeof url, "/psp/saves/put/%s/%s", token, enc);
+        char *r = http_text("POST", url, data, size, &status);
+        free(data);
+        free(r);
+        if (status != 200) {
+            snprintf(err, errn, "Upload of %.60s failed (HTTP %d)", fname, status);
+            sceIoDclose(d);
+            goto out;
+        }
+        files++;
+    }
+    sceIoDclose(d);
+
+    snprintf(url, sizeof url, "/psp/saves/commit/%s", token);
+    char *r = http_text("POST", url, "", 0, &status);
+    if (r && status == 200) {
+        result = !strncmp(r, "unchanged", 9) ? 0 : 1;
+        lg("saves: %s: %d files, %s", dir, files, result ? "saved" : "unchanged");
+    } else {
+        snprintf(err, errn, "Server: HTTP %d", status);
+    }
+    free(r);
+out:
+    free(token);
+    if (result < 0)
+        lg("saves: backup of %s failed: %s", dir, err);
+    return result;
+}
+
+/* Back up several local saves; shows a box and a summary. */
+static void backup_saves(int *idx, int n)
+{
+    BusyBox box = { "Backing up saves", NULL, 0, n };
+    push_layer(draw_busy, &box, 0);
+    int saved = 0, same = 0, failed = 0;
+    char err[120] = "", first_err[160] = "";
+    for (int i = 0; i < n; i++) {
+        Save *s = &saves[idx[i]];
+        box.index = i;
+        box.what = s->dir;
+        present();
+        int r = backup_save(s->dir, &box, err, sizeof err);
+        if (r > 0) saved++;
+        else if (r == 0) same++;
+        else {
+            failed++;
+            if (!first_err[0])
+                snprintf(first_err, sizeof first_err, "%s: %s", s->dir, err);
+        }
+        s->marked = 0;
+        if (cancel_pressed())
+            break;
+    }
+    pop_layer();
+    send_log();
+    char l1[96];
+    snprintf(l1, sizeof l1, "%d saved, %d unchanged%s", saved, same, failed ? "" : ".");
+    if (failed) {
+        char l1b[120];
+        snprintf(l1b, sizeof l1b, "%s, %d failed.", l1, failed);
+        message(RED, "Backup finished with errors", l1b, first_err, "X:OK", PSP_CTRL_CROSS);
+    } else {
+        message(GREEN, "Backup finished", l1, "Unchanged saves are not stored again.", "X:OK", PSP_CTRL_CROSS);
+    }
+}
+
+/* --- restore / copy to the PSP --- */
+
+/* Download server save version `path` into PSP/SAVEDATA/<dir>, replacing it. */
+static int restore_save(Save *s, const char *path)
+{
+    char base[64], local_dir[200], url[400], enc[300], err[120];
+    int status;
+    savedata_dir(base, sizeof base);
+    snprintf(local_dir, sizeof local_dir, "%s/%s", base, s->dir);
+
+    Save *local = find_save(SV_LOCAL, s->dir);
+    if (local) {
+        char l2[220];
+        snprintf(l2, sizeof l2, "%s%s%s", local->stitle, local->detail[0] ? " - " : "", local->detail);
+        if (message(YELLOW, "Replace the save on this PSP?",
+                    "It is backed up to the server first, so you can go back to it.", l2,
+                    "X:Replace|O:Cancel", PSP_CTRL_CROSS | PSP_CTRL_CIRCLE) & PSP_CTRL_CIRCLE)
+            return DL_CANCEL;
+        BusyBox box = { "Backing up the current save", s->dir, 0, 1 };
+        push_layer(draw_busy, &box, 0);
+        int r = backup_save(s->dir, &box, err, sizeof err);
+        pop_layer();
+        if (r < 0 && message(RED, "Backup failed", err, "Replace the save anyway?",
+                             "X:Replace|O:Cancel", PSP_CTRL_CROSS | PSP_CTRL_CIRCLE) & PSP_CTRL_CIRCLE)
+            return DL_CANCEL;
+    }
+
+    url_encode(path, enc, sizeof enc);
+    snprintf(url, sizeof url, "/psp/saves/files/%s", enc);
+    char *list = http_text("GET", url, NULL, 0, &status);
+    if (!list || status != 200) {
+        free(list);
+        snprintf(err, sizeof err, "Cannot get the file list (HTTP %d).", status);
+        message(RED, "Copy failed", s->dir, err, "X:OK", PSP_CTRL_CROSS);
+        return DL_ERROR;
+    }
+
+    char title[96];
+    snprintf(title, sizeof title, "%s", s->title[0] ? s->title : s->dir);
+    Progress p = { .base = base, .folder = path, .local = s->dir, .index = 1, .count = 1,
+                   .url_prefix = "/psp/saves/file/", .title = title, .icon_key = s->path,
+                   .overwrite = 1 };
+    p.start = now_us();
+    push_layer(draw_progress_screen, &p, 1);
+    for (char *c = list; *c; ) {
+        char *t = strchr(c, '\t'), *nl = strchr(c, '\n');
+        if (!t || !nl)
+            break;
+        p.total += atoll(t + 1);
+        p.file_count++;
+        c = nl + 1;
+    }
+    mkdirs(local_dir);
+    int result = DL_OK;
+    char names[64][64];
+    int name_count = 0;
+    char *save_ptr;
+    for (char *line = strtok_r(list, "\n", &save_ptr); line && result == DL_OK;
+         line = strtok_r(NULL, "\n", &save_ptr)) {
+        char *t = strchr(line, '\t');
+        if (!t)
+            continue;
+        *t = 0;
+        p.file_index++;
+        if (strstr(line, "..") || line[0] == '/')
+            continue;
+        if (name_count < 64)
+            snprintf(names[name_count++], sizeof names[0], "%s", line);
+        result = download_file(&p, line, atoll(t + 1));
+    }
+    free(list);
+    pop_layer();
+
+    if (result == DL_OK) {
+        /* files of the old save that the new one does not have */
+        SceUID d = sceIoDopen(local_dir);
+        if (d >= 0) {
+            SceIoDirent e;
+            memset(&e, 0, sizeof e);
+            while (sceIoDread(d, &e) > 0) {
+                int keep = FIO_S_ISDIR(e.d_stat.st_mode);
+                for (int i = 0; !keep && i < name_count; i++)
+                    keep = !strcmp(names[i], e.d_name);
+                if (!keep) {
+                    char old[480];
+                    snprintf(old, sizeof old, "%s/%s", local_dir, e.d_name);
+                    lg("saves: removing old file %s", old);
+                    sceIoRemove(old);
+                }
+                memset(&e, 0, sizeof e);
+            }
+            sceIoDclose(d);
+        }
+        lg("saves: %s -> %s done", path, local_dir);
+    } else if (result == DL_ERROR) {
+        message(RED, "Copy failed", p.note[0] ? p.note : "See the log.", NULL, "X:OK", PSP_CTRL_CROSS);
+    }
+    send_log();
+    return result;
+}
+
+/* Pick a backup version: returns 0 and fills path, or -1. */
+static int choose_version(Save *s, char *path, size_t n)
+{
+    if (s->versions <= 1) {
+        snprintf(path, n, "%s", s->path);
+        return 0;
+    }
+    char url[200], enc[120];
+    int status;
+    url_encode(s->dir, enc, sizeof enc);
+    snprintf(url, sizeof url, "/psp/saves/versions/%s", enc);
+    char *list = http_text("GET", url, NULL, 0, &status);
+    if (!list || status != 200) {
+        free(list);
+        return -1;
+    }
+    static char items[30][48];
+    static char stamps[30][24];
+    int count = 0;
+    char *save_ptr;
+    for (char *line = strtok_r(list, "\n", &save_ptr); line && count < 30;
+         line = strtok_r(NULL, "\n", &save_ptr)) {
+        char *f[3], when[24];
+        if (split_tabs(line, f, 3) < 2)
+            continue;
+        snprintf(stamps[count], sizeof stamps[0], "%s", f[0]);
+        stamp_text(f[0], when, sizeof when);
+        snprintf(items[count], sizeof items[0], "%s%s  %.24s", when, count == 0 ? " (newest)" : "",
+                 count == 0 ? "" : f[2] ? f[2] : "");
+        count++;
+    }
+    free(list);
+    if (!count)
+        return -1;
+    int sel = menu("Which backup?", items, count, 0);
+    if (sel < 0)
+        return -1;
+    snprintf(path, n, "backups/%s/%s", s->dir, stamps[sel]);
+    return 0;
+}
+
+/* --- screen --- */
+
+typedef struct {
+    int sel, top;
+    float hl;
+    int load_failed;
+} SaveBrowser;
+
+static void draw_saves(void *ctx)
+{
+    SaveBrowser *br = ctx;
+    char line[200], sz[32], when[24];
+    int counts[3] = { 0, 0, 0 }, marked = 0;
+    for (int i = 0; i < save_count; i++) {
+        counts[(int)saves[i].kind]++;
+        marked += saves[i].marked;
+    }
+    top_bar("Saves");
+
+    static const char *names[3] = { "On this PSP", "Backups", "100% saves" };
+    int x = LIST_X;
+    x += button_glyph(x, 43, "L") + 6;
+    for (int i = 0; i < 3; i++) {
+        snprintf(line, sizeof line, "%s  %d", names[i], counts[i]);
+        int w = text_w(FONT_SMALL, line) + 18;
+        rrect(x, 34, w, 18, 9, i == stab ? ACCENT : RGBA(255, 255, 255, 18));
+        text(FONT_SMALL, x + 9, 35, i == stab ? WHITE : TEXT2, line);
+        x += w + 5;
+    }
+    button_glyph(x + 1, 43, "R");
+
+    card(LIST_X - 4, LIST_Y - 4, LIST_W + 8, LIST_ROWS * ROW_H + 8);
+    if (sview_count == 0) {
+        text_center(FONT_BODY, LIST_X + LIST_W / 2, LIST_Y + 60, TEXT2,
+                    stab == SV_LOCAL ? "No saves on this PSP." :
+                    stab == SV_BACKUP ? "No backups yet." : "No saves in the library.");
+        text_center(FONT_SMALL, LIST_X + LIST_W / 2, LIST_Y + 84, DIM,
+                    stab == SV_LOCAL ? "" : stab == SV_BACKUP ? "Back them up in \"On this PSP\"." :
+                    "Upload ZIPs on the server's web page.");
+    } else {
+        ease(&br->hl, (float)(br->sel - br->top));
+        clip(LIST_X - 4, LIST_Y, LIST_W + 8, LIST_ROWS * ROW_H);
+        int hy = LIST_Y + (int)(br->hl * ROW_H);
+        rrect(LIST_X, hy, LIST_W - 6, ROW_H, 6, alpha(ACCENT, 140));
+        rrect(LIST_X, hy + 4, 3, ROW_H - 8, 1, CYAN);
+        for (int i = 0; i < LIST_ROWS && br->top + i < sview_count; i++) {
+            int vi = br->top + i;
+            Save *s = &saves[sview[vi]];
+            int y = LIST_Y + i * ROW_H;
+            int ok = s->kind == SV_LOCAL ? s->backed_up : s->on_psp;
+            if (s->marked)
+                rrect(LIST_X + 8, y + 6, 10, 10, 3, YELLOW);
+            else if (ok)
+                shape(SHAPE_CIRCLE, LIST_X + 8, y + 6, 10, GREEN);
+            snprintf(line, sizeof line, "%s%s%s", s->title[0] ? s->title : s->dir,
+                     s->stitle[0] ? " - " : "", s->stitle);
+            u32 c = vi == br->sel ? WHITE : s->marked ? YELLOW : RGBA(225, 232, 245, 255);
+            text_fit(FONT_BODY, LIST_X + 24, y + 1, LIST_W - 100, c, line);
+            if (s->kind == SV_BACKUP && s->versions > 1)
+                snprintf(sz, sizeof sz, "%d versions", s->versions);
+            else
+                human_size(sz, sizeof sz, s->size);
+            text_right(FONT_SMALL, LIST_X + LIST_W - 14, y + 4, vi == br->sel ? WHITE : DIM, sz);
+        }
+        no_clip();
+        if (sview_count > LIST_ROWS) {
+            int track = LIST_ROWS * ROW_H, th = track * LIST_ROWS / sview_count;
+            if (th < 12) th = 12;
+            int ty = LIST_Y + (track - th) * br->top / (sview_count - LIST_ROWS);
+            rrect(LIST_X + LIST_W - 3, LIST_Y, 3, track, 1, RGBA(255, 255, 255, 20));
+            rrect(LIST_X + LIST_W - 3, ty, 3, th, 1, TEXT2);
+        }
+    }
+    if (br->load_failed)
+        text(FONT_SMALL, LIST_X, 235, RED, "Server list failed - /\\ reloads");
+    else if (stab == SV_LOCAL)
+        textf(FONT_SMALL, LIST_X, 235, DIM, "%d saves   -   %d marked   -   green = backed up", sview_count, marked);
+    else
+        textf(FONT_SMALL, LIST_X, 235, DIM, "%d saves   -   green = also on this PSP", sview_count);
+
+    int px = PANEL_X, pw = SCR_W - PANEL_X - 8;
+    card(px, 34, pw, 214);
+    if (sview_count) {
+        Save *s = &saves[sview[br->sel]];
+        Save *icon_src = s->kind == SV_LOCAL ? find_save(SV_BACKUP, s->dir) : s;
+        draw_icon(icon_src ? icon_find(icon_src->path) : NULL, s->title[0] ? s->title : s->dir,
+                  px + (pw - ICON_W) / 2, 44);
+        int y = text_wrap(FONT_BOLD, px + 10, 130, pw - 20, 2, WHITE, s->title[0] ? s->title : s->dir);
+        if (s->stitle[0])
+            y = text_wrap(FONT_SMALL, px + 10, y + 1, pw - 20, 1, CYAN, s->stitle);
+        if (s->detail[0])
+            y = text_wrap(FONT_SMALL, px + 10, y + 1, pw - 20, 2, TEXT2, s->detail);
+        if (s->kind == SV_LIBRARY && s->note[0])
+            y = text_wrap(FONT_SMALL, px + 10, y + 1, pw - 20, 1, YELLOW, s->note);
+        if (s->kind == SV_BACKUP) {
+            stamp_text(s->stamp, when, sizeof when);
+            snprintf(line, sizeof line, "newest %s", when);
+        } else {
+            snprintf(line, sizeof line, "%s", s->dir);
+        }
+        text_fit(FONT_SMALL, px + 10, y + 2, pw - 20, DIM, line);
+        const char *st;
+        u32 sc;
+        if (s->kind == SV_LOCAL) {
+            st = s->backed_up ? "Backed up" : "No backup yet";
+            sc = s->backed_up ? GREEN : YELLOW;
+        } else {
+            st = s->on_psp ? "Also on this PSP" : "Not on this PSP";
+            sc = s->on_psp ? GREEN : TEXT2;
+        }
+        int sw = text_w(FONT_SMALL, st) + 16;
+        rrect(px + 10, 226, sw, 16, 8, alpha(sc, 50));
+        text(FONT_SMALL, px + 18, 226, sc, st);
+    }
+    hint_bar(stab == SV_LOCAL ? "X:Back up|[]:Mark|/\\:Back up all|SELECT:Reload|O:Back" :
+             stab == SV_BACKUP ? "X:Restore|SELECT:Reload|O:Back" : "X:Copy to PSP|SELECT:Reload|O:Back");
+}
+
+static void saves_screen(void)
+{
+    static SaveBrowser br;
+    const u32 keys_used = REPEAT_MASK | PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_CROSS |
+                          PSP_CTRL_SQUARE | PSP_CTRL_TRIANGLE | PSP_CTRL_CIRCLE | PSP_CTRL_SELECT;
+    memset(&br, 0, sizeof br);
+    push_layer(draw_saves, &br, 1);
+    present();
+    br.load_failed = load_saves() < 0;
+
+    int last_sel = -1;
+    u64 sel_since = 0;
+    for (;;) {
+        if (br.sel >= sview_count)
+            br.sel = sview_count ? sview_count - 1 : 0;
+        if (br.sel < br.top)
+            br.top = br.sel;
+        if (br.sel >= br.top + LIST_ROWS)
+            br.top = br.sel - LIST_ROWS + 1;
+        if (br.sel != last_sel) {
+            last_sel = br.sel;
+            sel_since = now_us();
+        }
+        present();
+        u32 b = pressed() & keys_used;
+        if (!b) {
+            if (!(old_buttons & keys_used) && sview_count && now_us() - sel_since > 200 * 1000) {
+                Save *s = &saves[sview[br.sel]];
+                Save *src = s->kind == SV_LOCAL ? find_save(SV_BACKUP, s->dir) : s;
+                if (src && !icon_find(src->path))
+                    icon_fetch_url(src->path, "/psp/saves/icon/");
+            }
+            continue;
+        }
+        if (b & PSP_CTRL_CIRCLE)
+            break;
+        if (b & PSP_CTRL_SELECT) {
+            br.load_failed = load_saves() < 0;
+            continue;
+        }
+        if (b & (PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER)) {
+            stab = (stab + (b & PSP_CTRL_RTRIGGER ? 1 : 2)) % 3;
+            build_save_view();
+            br.sel = br.top = 0;
+            br.hl = 0;
+            continue;
+        }
+        if ((b & PSP_CTRL_TRIANGLE) && stab == SV_LOCAL && sview_count) {
+            char l1[64];
+            snprintf(l1, sizeof l1, "All %d saves on this PSP.", sview_count);
+            if (message(ACCENT, "Back up all saves?", l1, "Only changed ones are stored again.",
+                        "X:Back up|O:Cancel", PSP_CTRL_CROSS | PSP_CTRL_CIRCLE) & PSP_CTRL_CROSS) {
+                backup_saves(sview, sview_count);
+                br.load_failed = load_saves() < 0;
+            }
+            continue;
+        }
+        if (!sview_count)
+            continue;
+        int sel = br.sel;
+        if (b & PSP_CTRL_UP) sel = sel > 0 ? sel - 1 : sview_count - 1;
+        if (b & PSP_CTRL_DOWN) sel = sel < sview_count - 1 ? sel + 1 : 0;
+        if (b & PSP_CTRL_LEFT) sel = sel > LIST_ROWS ? sel - LIST_ROWS : 0;
+        if (b & PSP_CTRL_RIGHT) sel = sel + LIST_ROWS < sview_count ? sel + LIST_ROWS : sview_count - 1;
+        if ((b & PSP_CTRL_SQUARE) && stab == SV_LOCAL) {
+            saves[sview[sel]].marked ^= 1;
+            if (sel < sview_count - 1)
+                sel++;
+        }
+        br.sel = sel;
+        if (b & PSP_CTRL_CROSS) {
+            Save *s = &saves[sview[br.sel]];
+            if (stab == SV_LOCAL) {
+                int idx[256], n = 0;
+                for (int i = 0; i < sview_count && n < 256; i++)
+                    if (saves[sview[i]].marked)
+                        idx[n++] = sview[i];
+                if (!n)
+                    idx[n++] = sview[br.sel];
+                backup_saves(idx, n);
+            } else {
+                char path[160];
+                char dir[48];
+                snprintf(dir, sizeof dir, "%s", s->dir);
+                if (choose_version(s, path, sizeof path) < 0)
+                    continue;
+                int r = restore_save(s, path);
+                if (r == DL_OK) {
+                    char l1[120];
+                    snprintf(l1, sizeof l1, "PSP/SAVEDATA/%s", dir);
+                    message(GREEN, "Save copied to the PSP", l1, "Start the game and load it.",
+                            "X:OK", PSP_CTRL_CROSS);
+                }
+            }
+            br.load_failed = load_saves() < 0;
+        }
+    }
+    save_icons_forget();
+    pop_layer();
+}
+
 static int main_menu(void)
 {
-    char items[10][48];
+    char items[11][48];
     int n, sel = 0;
     for (;;) {
         n = 0;
+        snprintf(items[n++], sizeof items[0], "Saves (back up / restore / 100%%)");
         snprintf(items[n++], sizeof items[0], "Search...");
         snprintf(items[n++], sizeof items[0], "Sort by: %s", cfg_sort ? "size (biggest first)" : "name");
         snprintf(items[n++], sizeof items[0], "Download folder: PSP/GAME%s%.20s", cfg_dest[0] ? "/" : "", cfg_dest);
@@ -3114,16 +3878,17 @@ static int main_menu(void)
         sel = menu("Menu", items, n, sel);
         switch (sel) {
         case -1: return ACT_NONE;
-        case 0: search(); return ACT_NONE;
-        case 1: cfg_sort ^= 1; save_settings(); build_view(); return ACT_NONE;
-        case 2: choose_dest(); return ACT_NONE;
-        case 3: cfg_ask_dest ^= 1; save_settings(); break;     /* stay in the menu */
-        case 4: for (int i = 0; i < game_count; i++) games[i].marked = 0; return ACT_NONE;
-        case 5: return ACT_RELOAD;
-        case 6: speed_test(); return ACT_NONE;
-        case 7: view_log(); return ACT_NONE;
-        case 8: send_log_box(); return ACT_NONE;
-        case 9: send_log(); quit(); return ACT_NONE;
+        case 0: saves_screen(); return ACT_NONE;
+        case 1: search(); return ACT_NONE;
+        case 2: cfg_sort ^= 1; save_settings(); build_view(); return ACT_NONE;
+        case 3: choose_dest(); return ACT_NONE;
+        case 4: cfg_ask_dest ^= 1; save_settings(); break;     /* stay in the menu */
+        case 5: for (int i = 0; i < game_count; i++) games[i].marked = 0; return ACT_NONE;
+        case 6: return ACT_RELOAD;
+        case 7: speed_test(); return ACT_NONE;
+        case 8: view_log(); return ACT_NONE;
+        case 9: send_log_box(); return ACT_NONE;
+        case 10: send_log(); quit(); return ACT_NONE;
         }
     }
 }

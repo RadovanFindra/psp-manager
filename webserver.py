@@ -25,6 +25,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from common import BASE_DIR, connect, drop_table, table_exists
+from savestore import MAX_UPLOAD, SaveStore, save_info
 from installer import (build_database, cleanup_work_dir, game_info, game_lists,
                        install_game, is_installed)
 
@@ -308,6 +309,42 @@ def psp_icon(games_dir, folder):
     return icon
 
 
+def psp_save_icon(store, rel):
+    """ICON0.PNG of a save folder as ICON_W x ICON_H RGBA, or None."""
+    folder = store.save_folder(rel)
+    png = os.path.join(folder, "ICON0.PNG") if folder else None
+    try:
+        st = os.stat(png)
+    except (OSError, TypeError):
+        return None
+    key = ("save", png, st.st_mtime_ns, st.st_size)
+    with _icon_lock:
+        if key in _icon_cache:
+            return _icon_cache[key]
+    icon = None
+    try:
+        with open(png, "rb") as f:
+            w, h, rgba = _png_rgba(f.read(2 * 2**20))
+        icon = _resize_rgba(w, h, rgba, ICON_W, ICON_H)
+    except (OSError, ValueError, KeyError, zlib.error, struct.error) as e:
+        psp_log.info(f"save icon {rel}: {type(e).__name__}: {e}")
+    with _icon_lock:
+        _icon_cache[key] = icon
+    return icon
+
+
+def psp_save_list(store):
+    """One line per save for the PSP: B = backup (latest version), L = library."""
+    lines = []
+    for kind, items in (("B", store.backups()), ("L", store.library())):
+        for s in items:
+            versions = len(s.get("versions", [])) or 1
+            lines.append("\t".join(str(v) for v in (
+                kind, s["path"], s["dir"], s["game_id"], versions, s["stamp"], s["size"],
+                s["title"], s["save_title"], s["detail"], s.get("note", ""))) + "\n")
+    return "".join(lines)
+
+
 def psp_game_page(games_dir, start, count, refresh=False):
     """(total, [(folder, bytes)]) for one page. Page 0 rescans; later pages
     come from the same snapshot so the list cannot shift while paging."""
@@ -334,7 +371,7 @@ def all_game_ids():
         return [r[0] for r in conn.execute("SELECT ID FROM games ORDER BY Name")]
 
 
-def make_handler(queue, games_dir, password):
+def make_handler(queue, games_dir, password, store):
     class Handler(BaseHTTPRequestHandler):
         timeout = 120  # a vanished PSP must not hold a thread forever
 
@@ -459,6 +496,12 @@ def make_handler(queue, games_dir, password):
                 self.plog(200, note=f"{len(files)} files")
             elif url.path.startswith("/psp/file/"):
                 self.send_file(urllib.parse.unquote(url.path[len("/psp/file/"):]))
+            elif url.path.startswith("/psp/saves/"):
+                self.saves_get(urllib.parse.unquote(url.path[len("/psp/saves/"):]))
+            elif url.path == "/api/saves":
+                self.send_json({"backups": store.backups(), "library": store.library()})
+            elif url.path.startswith("/download-save/"):
+                self.send_save_zip(urllib.parse.unquote(url.path[len("/download-save/"):]))
             elif url.path.startswith("/download/"):
                 self.send_zip(urllib.parse.unquote(url.path[len("/download/"):]))
             else:
@@ -469,6 +512,10 @@ def make_handler(queue, games_dir, password):
                 return
             if self.path == "/psp/log":
                 return self.receive_psp_log()
+            if self.path.startswith("/psp/saves/"):
+                return self.saves_post(urllib.parse.unquote(self.path[len("/psp/saves/"):]))
+            if self.path.startswith("/api/saves/upload"):
+                return self.saves_upload()
             try:
                 data = self.read_json()
             except ValueError:
@@ -489,6 +536,12 @@ def make_handler(queue, games_dir, password):
             elif path == "/api/db/drop":
                 drop_table("games")
                 self.send_json({"message": "Database dropped"})
+            elif path == "/api/saves/delete":
+                try:
+                    store.delete(data.get("path", ""))
+                except ValueError as e:
+                    return self.send_json({"message": str(e)}, 404)
+                self.send_json({"message": "Deleted"})
             else:
                 self.send_error(404)
 
@@ -500,11 +553,11 @@ def make_handler(queue, games_dir, password):
             self.end_headers()
             self.wfile.write(body)
 
-        def send_file(self, rel):
-            """One game file for the PSP client. Supports "Range: bytes=N-" and
-            "bytes=N-M" (the PSP fetches big files in pieces)."""
+        def send_file(self, rel, resolve=None):
+            """One game (or save) file for the PSP client. Supports "Range: bytes=N-"
+            and "bytes=N-M" (the PSP fetches big files in pieces)."""
             t0 = time.monotonic()
-            path = safe_game_path(games_dir, rel)
+            path = resolve(rel) if resolve else safe_game_path(games_dir, rel)
             if not path or not os.path.isfile(path):
                 self.plog(404)
                 return self.send_error(404)
@@ -583,6 +636,98 @@ def make_handler(queue, games_dir, password):
             self.plog(200, note=f"log {body.count(chr(10))} lines")
             self.send_text("ok\n")
 
+        # ----- saves -----
+        def read_body(self, limit):
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            if length > limit:
+                raise ValueError("too big")
+            return self.rfile.read(length)
+
+        def saves_get(self, rest):
+            if rest == "list":
+                text = psp_save_list(store)
+                self.send_text(text)
+                self.plog(200, note=f"{text.count(chr(10))} saves")
+            elif rest.startswith("versions/"):
+                save_dir = rest[len("versions/"):]
+                lines = []
+                for stamp in store.versions(save_dir):
+                    info = store.save_folder(f"backups/{save_dir}/{stamp}")
+                    i = save_info(info, save_dir)
+                    lines.append(f"{stamp}\t{i['size']}\t{i['detail']}\n")
+                self.send_text("".join(lines))
+                self.plog(200, note=f"{len(lines)} versions")
+            elif rest.startswith("files/"):
+                files = store.files(rest[len("files/"):])
+                if files is None:
+                    self.plog(404)
+                    return self.send_error(404)
+                self.send_text("".join(f"{rel}\t{size}\n" for rel, size in files))
+                self.plog(200, note=f"{len(files)} files")
+            elif rest.startswith("file/"):
+                rel = rest[len("file/"):]
+                # only files inside a save version: backups/<dir>/<stamp>/... or library/<id>/<dir>/...
+                ok = len(rel.split("/")) >= 4
+                self.send_file(rel, lambda r: store.path(r) if ok else None)
+            elif rest.startswith("icon/"):
+                icon = psp_save_icon(store, rest[len("icon/"):])
+                if icon is None:
+                    return self.send_error(404)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(icon)))
+                self.end_headers()
+                self.wfile.write(icon)
+            else:
+                self.send_error(404)
+
+        def saves_post(self, rest):
+            """Backup upload from the PSP: begin/<dir>, put/<token>/<file>, commit/<token>."""
+            try:
+                if rest.startswith("begin/"):
+                    token = store.begin(rest[len("begin/"):])
+                    self.read_body(0)
+                    self.send_text(token + "\n")
+                    self.plog(200, note=f"backup of {rest[6:]} started")
+                elif rest.startswith("put/"):
+                    token, _, rel = rest[len("put/"):].partition("/")
+                    store.put(token, rel, self.read_body(64 * 2**20))
+                    self.send_text("ok\n")
+                elif rest.startswith("commit/"):
+                    result, stamp = store.commit(rest[len("commit/"):])
+                    self.send_text(f"{result}\t{stamp}\n")
+                    self.plog(200, note=f"backup {result} {stamp}")
+                else:
+                    self.send_error(404)
+            except ValueError as e:
+                self.plog(400, note=str(e))
+                self.send_error(400, str(e))
+
+        def saves_upload(self):
+            """ZIP with one or more saves from the web page -> library."""
+            params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                added = store.add_zip(self.read_body(MAX_UPLOAD), params.get("note", [""])[0])
+            except ValueError as e:
+                return self.send_json({"message": str(e)}, 400)
+            self.send_json({"added": added})
+
+        def send_save_zip(self, rel):
+            src = store.save_folder(rel)
+            files = store.files(rel)
+            if not src or files is None:
+                return self.send_error(404)
+            save_dir = rel.split("/")[1] if rel.startswith("backups/") else rel.split("/")[2]
+            name = save_dir + (("_" + rel.split("/")[2]) if rel.startswith("backups/") else "")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition",
+                             f"attachment; filename*=UTF-8''{urllib.parse.quote(name + '.zip')}")
+            self.end_headers()
+            with zipfile.ZipFile(self.wfile, "w", zipfile.ZIP_DEFLATED) as zf:
+                for f, _size in files:
+                    zf.write(os.path.join(src, *f.split("/")), f"PSP/SAVEDATA/{save_dir}/{f}")
+
         def send_zip(self, folder):
             # only plain folder names inside games_dir
             src = os.path.join(games_dir, folder)
@@ -612,6 +757,7 @@ PAGE = """<!DOCTYPE html>
   body { font: 15px/1.4 system-ui, sans-serif; margin: 0 auto; max-width: 1100px; padding: 16px; }
   h1 { font-size: 20px; margin: 0 0 12px; }
   h2 { font-size: 16px; margin: 0 0 8px; }
+  h3 { font-size: 15px; margin: 0 0 6px; }
   section { border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-bottom: 14px; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   input[type=search] { flex: 1; min-width: 200px; padding: 6px 8px; }
@@ -670,6 +816,32 @@ PAGE = """<!DOCTYPE html>
     <table><tbody id="installed"></tbody></table>
   </section>
 </div>
+
+<section>
+  <h2>Savy</h2>
+  <div class="grid">
+    <div>
+      <h3>Z&aacute;lohy z PSP</h3>
+      <p class="muted">Z&aacute;lohuje&scaron; ich v appke na PSP (Saves &gt; On this PSP). Ka&zcaron;d&aacute; zmena sa ulo&zcaron;&iacute; ako nov&aacute; verzia.</p>
+      <table><tbody id="backups"></tbody></table>
+    </div>
+    <div>
+      <h3>100% savy a in&eacute; stiahnut&eacute;</h3>
+      <div class="row">
+        <input type="file" id="savezip" accept=".zip">
+        <input type="text" id="savenote" placeholder="Pozn&aacute;mka, napr. 100% save">
+        <button class="primary" onclick="uploadSave()">Nahra&tcaron; ZIP</button>
+      </div>
+      <p class="muted" id="savemsg">ZIP so savom (prie&ccaron;inok s PARAM.SFO), hru server zist&iacute; s&aacute;m. Na PSP ho n&aacute;jde&scaron; v Saves &gt; 100% saves.</p>
+      <table><tbody id="library"></tbody></table>
+    </div>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <span>N&aacute;js&tcaron; save na internete:</span>
+    <input type="search" id="findq" placeholder="N&aacute;zov hry" oninput="$('findlinks').innerHTML = findLinks(this.value)">
+    <span id="findlinks"></span>
+  </div>
+</section>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -742,12 +914,75 @@ async function refresh() {
     : `<progress max="100" value="${j.progress}"></progress> ${Math.round(j.progress)} %`
   }</td></tr>`).join('') : '<tr><td class="muted">Prázdna</td></tr>';
   $('installed').innerHTML = s.installed.length ? s.installed.map(g => `<tr><td>${esc(g.folder)}</td>
-    <td>${g.size_mb} MB</td><td><a href="/download/${encodeURIComponent(g.folder)}">ZIP</a></td></tr>`).join('')
+    <td>${g.size_mb} MB</td><td><a href="/download/${encodeURIComponent(g.folder)}">ZIP</a></td>
+    <td class="muted">save: ${findLinks(g.folder.replace(/_[A-Z]{4}[0-9]{5}$/, ''))}</td></tr>`).join('')
     : '<tr><td class="muted">Zatiaľ nič</td></tr>';
 }
 
-refresh(); search();
+function findLinks(title) {
+  title = String(title || '').trim();
+  if (!title) return '';
+  const q = encodeURIComponent(title);
+  return `<a target="_blank" rel="noopener" href="https://gamefaqs.gamespot.com/search?game=${q}">GameFAQs</a> &middot; ` +
+         `<a target="_blank" rel="noopener" href="https://duckduckgo.com/?q=${q}+PSP+100%25+save+data">h&lcaron;ada&tcaron; 100% save</a>`;
+}
+
+function saveName(s) {
+  return `<b>${esc(s.title || s.dir)}</b><br><span class="muted">${esc(s.save_title)}${s.detail ? ' &middot; ' + esc(s.detail) : ''} &middot; ${esc(s.dir)}</span>`;
+}
+
+function stampText(st) {   // 20261219-153000 -> 19.12.2026 15:30
+  const m = /^([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})/.exec(st);
+  return m ? `${+m[3]}.${+m[2]}.${m[1]} ${m[4]}:${m[5]}` : st;
+}
+
+async function loadSaves() {
+  const s = await api('/api/saves');
+  $('backups').innerHTML = s.backups.length ? s.backups.map(b => `<tr><td>${saveName(b)}</td>
+    <td><select id="v_${esc(b.dir)}">${b.versions.map(v => `<option value="${esc(v)}">${stampText(v)}</option>`).join('')}</select>
+    <span class="muted">${b.versions.length} verzi${b.versions.length === 1 ? 'a' : b.versions.length < 5 ? 'e' : '&iacute;'}</span></td>
+    <td><a href="#" onclick="return saveZip('${esc(b.dir)}')">ZIP</a> &middot;
+        <a href="#" onclick="return delVersion('${esc(b.dir)}')">zmaza&tcaron;</a><br>${findLinks(b.title)}</td></tr>`).join('')
+    : '<tr><td class="muted">Zatia&lcaron; &ziacute;iadne</td></tr>';
+  $('library').innerHTML = s.library.length ? s.library.map(l => `<tr><td>${saveName(l)}${l.note ? '<br>' + esc(l.note) : ''}</td>
+    <td class="muted">${esc(l.stamp)}</td>
+    <td><a href="/download-save/${encodeURI(l.path)}">ZIP</a> &middot;
+        <a href="#" onclick="return delSave('${esc(l.path)}')">zmaza&tcaron;</a></td></tr>`).join('')
+    : '<tr><td class="muted">Zatia&lcaron; nič</td></tr>';
+}
+
+function saveZip(dir) {
+  location.href = '/download-save/' + encodeURI(`backups/${dir}/${$('v_' + dir).value}`);
+  return false;
+}
+
+async function delVersion(dir) {
+  const v = $('v_' + dir).value;
+  if (confirm(`Zmaza\u0165 z\u00e1lohu ${dir} z ${stampText(v)}?`))
+    { await api('/api/saves/delete', {path: `backups/${dir}/${v}`}); loadSaves(); }
+  return false;
+}
+
+async function delSave(path) {
+  if (confirm('Zmaza\u0165 tento save z kni\u017enice?')) { await api('/api/saves/delete', {path}); loadSaves(); }
+  return false;
+}
+
+async function uploadSave() {
+  const f = $('savezip').files[0];
+  if (!f) return alert('Vyber ZIP so savom.');
+  $('savemsg').textContent = 'Nahr\u00e1vam\u2026';
+  const r = await fetch('/api/saves/upload?note=' + encodeURIComponent($('savenote').value), {method: 'POST', body: f});
+  const j = await r.json();
+  $('savemsg').textContent = r.ok ? 'Pridan\u00e9: ' + j.added.map(a => (a.title || a.dir) + ' (' + a.dir + ')').join(', ')
+                                  : 'Chyba: ' + j.message;
+  $('savezip').value = '';
+  loadSaves();
+}
+
+refresh(); search(); loadSaves();
 setInterval(refresh, 2000);
+setInterval(loadSaves, 20000);
 </script>
 </body>
 </html>
@@ -761,6 +996,8 @@ def main():
     parser.add_argument("--password", default=os.environ.get("PSP_MANAGER_PASSWORD"),
                         help="require this password (HTTP basic auth, any user name); "
                              "or set PSP_MANAGER_PASSWORD")
+    parser.add_argument("--saves-dir", default=os.path.join(BASE_DIR, "SAVES"),
+                        help="where save backups and the save library are kept")
     parser.add_argument("--games-dir", default=os.path.join(BASE_DIR, "GAMES"),
                         help="where downloaded games are stored")
     args = parser.parse_args()
@@ -770,7 +1007,8 @@ def main():
     cleanup_work_dir(WORK_DIR)  # leftovers from an interrupted run
 
     queue = DownloadQueue(games_dir)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(queue, games_dir, args.password))
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(queue, games_dir, args.password,
+                                                                SaveStore(args.saves_dir)))
     print(f"PSP Manager web: http://{args.host}:{args.port}  (games in {games_dir})")
     if not args.password:
         print("Warning: no --password set, anyone who can reach this port can use it.")

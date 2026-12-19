@@ -258,6 +258,7 @@ temp/
 *.pkg
 *.exe
 SAVEDATA/
+SAVES/
 GAMES/
 .work/
 
