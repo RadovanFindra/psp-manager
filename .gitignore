@@ -258,5 +258,10 @@ temp/
 *.pkg
 *.exe
 SAVEDATA/
+SAVES/
 GAMES/
 .work/
+
+# PSP Manager logs
+psp-server.log
+psp-client.log
