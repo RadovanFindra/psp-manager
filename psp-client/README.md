@@ -58,8 +58,8 @@ rescans), `/psp/files/<folder>`, `/psp/file/<folder>/<path>` (supports `Range`),
 
 UP/DOWN move (hold to scroll) · LEFT/RIGHT page · L/R tabs (All / Not installed /
 Installed) · X download (marked or current) · [] mark · SELECT search ·
-START menu (saves, sort, download folder, speed test, log) · O clear search / cancel
-download · /\ reload
+START menu (saves, UMD dump, dumps on the server, sort, download folder, speed
+test, log) · O clear search / cancel download · /\ reload
 
 ## Saves
 
@@ -77,6 +77,58 @@ Before a save on the PSP is replaced it is backed up first, so nothing is lost.
 On the server everything is in `SAVES/` (`--saves-dir`): `backups/<SAVEDIR>/<date>/`
 and `library/`. The web page also has ZIP downloads and "find a save" links
 (GameFAQs, web search) for each game.
+
+## UMD dumps
+
+START menu > **Dump the UMD in the drive** copies the disc in the drive, sector
+for sector, into an `.iso`. It asks where it should go:
+
+- **To the server**: nothing is written to the Memory Stick, so a 1.8 GB disc
+  needs no room on the card at all.
+- **To the Memory Stick**: `ms0:/ISO/<Title>_<DISCID>.iso`, ready for the CFW's
+  ISO loader. The app refuses to start if the card has less room than the disc.
+- **To both**: one pass over the disc, written to the card and sent to the
+  server at the same time.
+
+The disc is read in 256 KB pieces and sent to the server in 2 MB requests whose
+body comes straight off the drive, so the dump never needs much memory. The
+server stores whole pieces only and remembers how many bytes it has, so a dump
+that breaks (Wi-Fi gone, flat battery, O pressed) carries on where it stopped,
+even days later - on the card a half-finished dump waits as `<name>.iso.part`.
+Before it starts, the app says whether the server already has this disc.
+
+USB mode is much faster than the PSP's Wi-Fi here: a full disc over Wi-Fi takes
+hours, so plug the PSP into the charger (the app keeps it from sleeping).
+
+On the server the dumps are in `UMD/` (`--umd-dir`), listed on the web page
+under "UMD dumpy" with a download link. There you can also pack a dump to
+**CSO** (roughly 60-70 % of the ISO, and the CFW reads it directly), keeping
+or removing the ISO; `--cso keep` / `--cso replace` does that automatically for
+every finished dump, `--cso off` (the default) only when you ask on the page.
+The compressing happens on the PC, never on the PSP.
+
+### Copying dumps back to the PSP
+
+START menu > **UMD dumps on the server** lists what the server holds and copies
+a dump onto this PSP with X, into `ms0:/ISO/`, where the firmware's ISO loader
+finds it. Green means that dump is already on this PSP (same name, same size).
+The panel shows the size, whether it is an ISO or a packed CSO, and how much
+room is left on the card; the app refuses a copy that would not fit. SELECT
+reloads the list, O goes back.
+
+The copy is the same download the games use, so it is resumable: an unfinished
+one waits as `<name>.iso.part` and carries on when you start it again, and the
+progress screen shows speed, ETA and the retry notes.
+
+Endpoints: `POST /psp/umd/begin/<disc id>?size=&title=` -> `<token>\t<bytes it
+has>`, `POST /psp/umd/put/<token>?offset=N` (the piece as the body; 409 with
+"expected offset N" when a piece would leave a hole), `POST
+/psp/umd/commit/<token>`, `POST /psp/umd/cancel/<token>`,
+`GET /psp/umd/status/<disc id>?size=N` -> `<bytes it has>\t<finished dumps>`,
+`GET /psp/umd/list` -> `<name>\t<size>\t<title>` per dump, and
+`GET /psp/umd/file/<name>` (supports `Range`).
+
+Dump only discs you own.
 
 ## Logs
 

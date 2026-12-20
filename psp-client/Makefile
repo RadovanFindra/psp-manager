@@ -5,7 +5,7 @@ CFLAGS = -O2 -G0 -Wall
 CXXFLAGS = $(CFLAGS) -fno-exceptions -fno-rtti
 ASFLAGS = $(CFLAGS)
 
-LIBS = -lpspkubridge -lpspgu -lpspnet_apctl -lpspnet_resolver -lpsputility -lpspnet_inet -lpspnet -lpsppower -lpsprtc -lpspwlan
+LIBS = -lpspumd -lpspkubridge -lpspgu -lpspnet_apctl -lpspnet_resolver -lpsputility -lpspnet_inet -lpspnet -lpsppower -lpsprtc -lpspwlan
 
 EXTRA_TARGETS = EBOOT.PBP pspdl_usb.prx
 PSP_EBOOT_TITLE = PSP Downloader

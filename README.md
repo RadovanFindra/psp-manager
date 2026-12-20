@@ -17,6 +17,27 @@ savedata you have to build yourself like  this: move save folders in "SAVADATA"
 this in simple term is fancy downloader that have database of games and it's location. You can use greatest UI man has ever made to build your database, look up games and download them. Also this tool comes with great way to manage your save files. Just copy contents of your "SAVEDATA" to "SAVEDATA" folder and refresh database. Now all your files are backed up in you PC and you can copy then by finding your save and clicking on Copy button.
 
 
+## Dumping your own UMDs
+The PSP app (psp-client) can also copy a disc from the UMD drive back to the server.
+START menu > "Dump the UMD in the drive", then pick where it goes: to the server
+(no space needed on the Memory Stick), to the card as `ms0:/ISO/<Title>_<DISCID>.iso`,
+or to both at once. A dump that gets interrupted continues where it stopped, so
+losing Wi-Fi or turning the PSP off costs you nothing.
+
+To go the other way, START menu > "UMD dumps on the server" lists the dumps and copies
+one back onto the PSP into `ms0:/ISO/`, ready for the CFW's ISO loader. That copy
+resumes too, and green marks the dumps already on the PSP.
+
+The dumps land in `UMD/` on the server and show up on the web page under "UMD dumpy",
+where you can download them or pack them to CSO (smaller, and the CFW reads it directly):
+
+```
+python webserver.py --password SECRET --umd-dir UMD --cso off
+```
+`--cso keep` compresses every finished dump and keeps the ISO, `--cso replace`
+compresses and removes it. Over the PSP's own Wi-Fi a full disc takes hours, so
+USB mode (see psp-client/README.md) is worth it here. Dump only discs you own.
+
 ## Visuals
 UI is simple Tkinter. it is not perfect but it will get job done.
 
