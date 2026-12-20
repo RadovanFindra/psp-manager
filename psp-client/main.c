@@ -3912,6 +3912,7 @@ static void saves_screen(void)
  * stopped - even days later.
  */
 
+#define UMD_SECTOR 2048              /* umd0: seeks in sectors, not bytes */
 #define UMD_SPAN (2 * 1024 * 1024)   /* bytes per request: a drop loses little */
 #define UMD_READ (256 * 1024)        /* bytes per read from the drive */
 
@@ -4033,7 +4034,8 @@ static SceUID umd_open(long long *size, char *err, size_t errn)
         lg("umd: sceIoOpen(umd0:) failed 0x%08X", fd);
         return -1;
     }
-    *size = sceIoLseek(fd, 0, PSP_SEEK_END);
+    /* umd0: counts in 2048-byte sectors: the end position is the sector count */
+    *size = (long long)sceIoLseek(fd, 0, PSP_SEEK_END) * UMD_SECTOR;
     sceIoLseek(fd, 0, PSP_SEEK_SET);
     if (*size <= 0) {
         snprintf(err, errn, "The drive did not say how big the disc is.");
@@ -4102,6 +4104,7 @@ static int dump_disc(Dump *d, SceUID umd, char *err, size_t errn)
     }
     off = to_server && to_stick ? (server_got < stick_done ? server_got : stick_done)
                                 : to_server ? server_got : stick_done;
+    off -= off % UMD_SECTOR;                 /* the drive seeks by whole sectors */
     d->done = off;
     lg("umd: dumping %s [%s] %lld bytes from %lld, target %d",
        d->title, d->disc_id, d->size, off, d->target);
@@ -4117,7 +4120,7 @@ static int dump_disc(Dump *d, SceUID umd, char *err, size_t errn)
             if (http_open(&h, "POST", url, 0, -1, NULL, (int)span) < 0)
                 goto retry;
         }
-        if (sceIoLseek(umd, off, PSP_SEEK_SET) != off ||
+        if (sceIoLseek(umd, off / UMD_SECTOR, PSP_SEEK_SET) != off / UMD_SECTOR ||
             (to_stick && sceIoLseek(iso_fd, off, PSP_SEEK_SET) != off)) {
             snprintf(err, errn, "Lost the place in the file at %lld bytes.", off);
             if (to_server)
