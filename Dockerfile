@@ -7,7 +7,7 @@ FROM python:3.12-slim
 WORKDIR /app
 RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
     pip install --no-cache-dir --no-index --find-links /wheels requests future aenum cryptography pycryptodomex ecdsa fastxor
-COPY common.py installer.py savestore.py unpack.py webserver.py psp.ico ./
+COPY common.py installer.py savestore.py umdstore.py unpack.py webserver.py psp.ico ./
 COPY important_files ./important_files
 ENV PSP_DATA_DIR=/data PYTHONUNBUFFERED=1
 VOLUME /data

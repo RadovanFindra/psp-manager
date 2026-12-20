@@ -1136,7 +1136,7 @@ def main():
                         help="where save backups and the save library are kept")
     parser.add_argument("--games-dir", default=os.path.join(DATA_DIR, "GAMES"),
                         help="where downloaded games are stored")
-    parser.add_argument("--umd-dir", default=os.path.join(BASE_DIR, "UMD"),
+    parser.add_argument("--umd-dir", default=os.path.join(DATA_DIR, "UMD"),
                         help="where UMD dumps from the PSP are stored")
     parser.add_argument("--cso", choices=["off", "keep", "replace"], default="off",
                         help="compress a finished dump to CSO: off (only when you ask on the "

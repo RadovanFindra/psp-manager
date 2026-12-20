@@ -9,3 +9,4 @@ services:
     volumes:
       - ./data:/data                          # database, SAVES/, logs
       - ${PSP_GAMES_DIR:-./data/GAMES}:/data/GAMES   # downloaded games
+      - ${PSP_UMD_DIR:-./data/UMD}:/data/UMD      # UMD disc dumps
