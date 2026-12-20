@@ -36,6 +36,10 @@ custom firmware's kubridge.
 
 ## Build
 
+    ./build-psp.sh        # from the repo root; result in psp-client/dist/
+
+Or by hand in this folder (no Docker build stage):
+
     docker run --rm -v "$PWD":/src -w /src -u $(id -u):$(id -g) pspdev/pspdev make
 
 ## Install on the PSP (custom firmware needed)
