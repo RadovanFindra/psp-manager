@@ -4046,6 +4046,31 @@ static SceUID umd_open(long long *size, char *err, size_t errn)
     return fd;
 }
 
+/* Read `want` bytes (whole sectors) at byte position `pos` from umd0:. The
+ * raw drive counts in sectors, so ask that way first; if it refuses, try a
+ * byte count. What worked is remembered (and logged once). Returns want or a
+ * negative error. */
+static int umd_units = 0;                /* 0 unknown, 1 sectors, 2 bytes */
+
+static int umd_read(SceUID umd, void *buf, int want, long long pos)
+{
+    for (int units = umd_units ? umd_units : 1; units <= (umd_units ? umd_units : 2); units++) {
+        if (sceIoLseek(umd, pos / UMD_SECTOR, PSP_SEEK_SET) != pos / UMD_SECTOR)
+            return -2;
+        int got = sceIoRead(umd, buf, units == 1 ? want / UMD_SECTOR : want);
+        if (!umd_units)
+            lg("umd: first read of %d bytes asked in %s -> 0x%08X", want,
+               units == 1 ? "sectors" : "bytes", got);
+        if (got == (units == 1 ? want / UMD_SECTOR : want) || got == want) {
+            umd_units = units;
+            return want;
+        }
+        if (umd_units)
+            return got < 0 ? got : -1;
+    }
+    return -1;
+}
+
 /* Tell the server which disc is coming; sets the token and the bytes it has. */
 static int umd_begin(Dump *d, char *token, size_t tn, long long *got, char *err, size_t errn)
 {
@@ -4077,7 +4102,7 @@ static int umd_begin(Dump *d, char *token, size_t tn, long long *got, char *err,
 static int dump_disc(Dump *d, SceUID umd, char *err, size_t errn)
 {
     char url[512], part[320] = "", iso[320] = "", dir[300] = "", token[48] = "";
-    unsigned char *buf = malloc(UMD_READ);
+    unsigned char *buf = memalign(64, UMD_READ);   /* the drive wants aligned buffers */
     SceUID iso_fd = -1;
     int to_server = d->target != DUMP_STICK, to_stick = d->target != DUMP_SERVER;
     long long server_got = 0, stick_done = 0, off = 0;
@@ -4129,7 +4154,7 @@ static int dump_disc(Dump *d, SceUID umd, char *err, size_t errn)
         }
         for (long long sent = 0; sent < span; ) {
             int want = (int)(span - sent > UMD_READ ? UMD_READ : span - sent);
-            int got = sceIoRead(umd, buf, want);
+            int got = umd_read(umd, buf, want, off + sent);
             if (got != want) {                /* a scratched disc or a tired drive */
                 snprintf(err, errn, "Cannot read the disc at %lld bytes (0x%08X).", off + sent, got);
                 lg("umd: read at %lld wanted %d, got %d", off + sent, want, got);
