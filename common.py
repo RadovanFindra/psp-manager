@@ -7,7 +7,9 @@ from contextlib import closing
 
 # Resolve everything relative to this file, so the scripts work from any cwd.
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "games.sqlite")
+# Mutable data (database, games, saves, logs). Docker sets PSP_DATA_DIR=/data.
+DATA_DIR = os.environ.get("PSP_DATA_DIR") or BASE_DIR
+DB_PATH = os.path.join(DATA_DIR, "games.sqlite")
 SAVEDATA_DIR = os.path.join(BASE_DIR, "SAVEDATA")
 FIRMWARE_DIR = os.path.join(BASE_DIR, "important_files", "firmware")
 ICON_PATH = os.path.join(BASE_DIR, "psp.ico")

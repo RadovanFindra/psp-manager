@@ -24,14 +24,14 @@ import urllib.parse
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from common import BASE_DIR, connect, drop_table, table_exists
+from common import DATA_DIR, connect, drop_table, table_exists
 from savestore import MAX_UPLOAD, SaveStore, save_info
 from installer import (build_database, cleanup_work_dir, game_info, game_lists,
                        install_game, is_installed)
 
-WORK_DIR = os.path.join(BASE_DIR, ".work")
-PSP_SERVER_LOG = os.path.join(BASE_DIR, "psp-server.log")   # every /psp request
-PSP_CLIENT_LOG = os.path.join(BASE_DIR, "psp-client.log")   # logs uploaded by the PSP app
+WORK_DIR = os.path.join(DATA_DIR, ".work")
+PSP_SERVER_LOG = os.path.join(DATA_DIR, "psp-server.log")   # every /psp request
+PSP_CLIENT_LOG = os.path.join(DATA_DIR, "psp-client.log")   # logs uploaded by the PSP app
 
 psp_log = logging.getLogger("psp")
 psp_log.setLevel(logging.INFO)
@@ -996,9 +996,9 @@ def main():
     parser.add_argument("--password", default=os.environ.get("PSP_MANAGER_PASSWORD"),
                         help="require this password (HTTP basic auth, any user name); "
                              "or set PSP_MANAGER_PASSWORD")
-    parser.add_argument("--saves-dir", default=os.path.join(BASE_DIR, "SAVES"),
+    parser.add_argument("--saves-dir", default=os.path.join(DATA_DIR, "SAVES"),
                         help="where save backups and the save library are kept")
-    parser.add_argument("--games-dir", default=os.path.join(BASE_DIR, "GAMES"),
+    parser.add_argument("--games-dir", default=os.path.join(DATA_DIR, "GAMES"),
                         help="where downloaded games are stored")
     args = parser.parse_args()
 

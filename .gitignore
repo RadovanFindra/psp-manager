@@ -265,3 +265,4 @@ GAMES/
 # PSP Manager logs
 psp-server.log
 psp-client.log
+data/
