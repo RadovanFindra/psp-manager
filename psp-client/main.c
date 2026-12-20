@@ -23,6 +23,7 @@
 #include <psppower.h>
 #include <psprtc.h>
 #include <pspwlan.h>
+#include <pspumd.h>
 
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -1686,9 +1687,58 @@ static void http_close(Http *h)
     h->fd = -1;
 }
 
+/* Read the response headers of an open request. Returns 0 on success and
+ * closes the connection on failure. */
+static int http_headers(Http *h)
+{
+    char *end = NULL;
+    u64 start = now_us();
+    while (!end) {
+        if (h->len >= (int)sizeof h->buf - 1) {
+            lg("response headers too long");
+            goto fail;
+        }
+        int r = net_recv(h, h->buf + h->len, sizeof h->buf - 1 - h->len);
+        if (r == 0) {
+            lg("closed before headers (%d bytes)", h->len);
+            goto fail;
+        }
+        if (r < 0) {                    /* timeout tick (or error) */
+            if (now_us() - start > STALL_US) {
+                lg("no response headers in %d s, errno %d", STALL_US / 1000000, h->err);
+                goto fail;
+            }
+            sceKernelDelayThread(20 * 1000);
+            continue;
+        }
+        h->len += r;
+        h->buf[h->len] = 0;
+        end = strstr(h->buf, "\r\n\r\n");
+    }
+    *end = 0;
+    if (sscanf(h->buf, "HTTP/%*s %d", &h->status) != 1) {
+        lg("bad status line");
+        goto fail;
+    }
+    for (char *line = strstr(h->buf, "\r\n"); line; line = strstr(line + 2, "\r\n")) {
+        if (!strncasecmp(line + 2, "Content-Length:", 15))
+            h->length = atoll(line + 17);
+    }
+    h->pos = end + 4 - h->buf;
+    return 0;
+fail:
+    http_close(h);
+    return -1;
+}
+
 /*
  * Send a request and read the response headers. from/to: byte range (to < 0
  * = to the end, from <= 0 and to < 0 = no Range header). Returns 0 on success.
+ *
+ * body == NULL with body_len > 0 sends only the request head, with that
+ * Content-Length: the caller then pushes the body itself with net_send() and
+ * reads the answer with http_headers(). That is how a UMD dump goes straight
+ * from the drive into the socket, without holding a whole piece in memory.
  */
 static int http_open(Http *h, const char *method, const char *path, long long from, long long to,
                      const char *body, int body_len)
@@ -1739,7 +1789,7 @@ connected:
         snprintf(range, sizeof range, "Range: bytes=%lld-%lld\r\n", from, to);
     else if (from > 0)
         snprintf(range, sizeof range, "Range: bytes=%lld-\r\n", from);
-    if (body)
+    if (body || body_len > 0)
         snprintf(clen, sizeof clen, "Content-Length: %d\r\n", body_len);
     int n = snprintf(req, sizeof req,
                      "%s %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: PSPDownloader/" VERSION "\r\n"
@@ -1760,42 +1810,12 @@ connected:
         }
     }
 
-    /* read until the blank line that ends the headers */
-    char *end = NULL;
-    u64 start = now_us();
-    while (!end) {
-        if (h->len >= (int)sizeof h->buf - 1) {
-            lg("%s %s: response headers too long", method, path);
-            goto fail;
-        }
-        int r = net_recv(h, h->buf + h->len, sizeof h->buf - 1 - h->len);
-        if (r == 0) {
-            lg("%s %s: closed before headers (%d bytes)", method, path, h->len);
-            goto fail;
-        }
-        if (r < 0) {                    /* timeout tick (or error) */
-            if (now_us() - start > STALL_US) {
-                lg("%s %s: no response headers in %d s, errno %d", method, path,
-                   STALL_US / 1000000, h->err);
-                goto fail;
-            }
-            sceKernelDelayThread(20 * 1000);
-            continue;
-        }
-        h->len += r;
-        h->buf[h->len] = 0;
-        end = strstr(h->buf, "\r\n\r\n");
+    if (!body && body_len > 0)
+        return 0;                       /* the caller sends the body and reads the answer */
+    if (http_headers(h) < 0) {
+        lg("%s %s: no usable answer", method, path);
+        return -1;                      /* http_headers closed the connection */
     }
-    *end = 0;
-    if (sscanf(h->buf, "HTTP/%*s %d", &h->status) != 1) {
-        lg("%s %s: bad status line", method, path);
-        goto fail;
-    }
-    for (char *line = strstr(h->buf, "\r\n"); line; line = strstr(line + 2, "\r\n")) {
-        if (!strncasecmp(line + 2, "Content-Length:", 15))
-            h->length = atoll(line + 17);
-    }
-    h->pos = end + 4 - h->buf;
     return 0;
 fail:
     http_close(h);
@@ -2604,7 +2624,11 @@ static int receive(Progress *p, Http *h, SceUID fd, const char *rel, long long s
 static int download_file(Progress *p, const char *rel, long long size)
 {
     char dest[600], part[620], url[900], enc[800], tmp[700];
-    snprintf(dest, sizeof dest, "%s/%s/%s", p->base, p->local, rel);
+    /* local/folder are empty for a file that sits on its own, like a UMD dump */
+    if (p->local && p->local[0])
+        snprintf(dest, sizeof dest, "%s/%s/%s", p->base, p->local, rel);
+    else
+        snprintf(dest, sizeof dest, "%s/%s", p->base, rel);
     snprintf(part, sizeof part, "%s.part", dest);
 
     if (p->overwrite) {
@@ -2623,7 +2647,10 @@ static int download_file(Progress *p, const char *rel, long long size)
         have = 0;
     lg("%s: %lld bytes, resuming at %lld", rel, size, have);
 
-    snprintf(tmp, sizeof tmp, "%s/%s", p->folder, rel);
+    if (p->folder && p->folder[0])
+        snprintf(tmp, sizeof tmp, "%s/%s", p->folder, rel);
+    else
+        snprintf(tmp, sizeof tmp, "%s", rel);
     url_encode(tmp, enc, sizeof enc);
     snprintf(url, sizeof url, "%s%s", p->url_prefix ? p->url_prefix : "/psp/file/", enc);
 
@@ -3171,37 +3198,51 @@ static void save_icons_forget(void)
 }
 
 /* TITLE, SAVEDATA_TITLE and SAVEDATA_DETAIL from a PARAM.SFO file. */
+/* One text value out of a PARAM.SFO already in memory; 1 if it was there. */
+static int sfo_string(const unsigned char *buf, int n, const char *key, char *out, int dn)
+{
+    if (n < 20 || memcmp(buf, "\0PSF", 4))
+        return 0;
+    u32 key_start = get32(buf + 8), data_start = get32(buf + 12), count = get32(buf + 16);
+    for (u32 i = 0; i < count && 20 + i * 16 + 16 <= (u32)n; i++) {
+        const unsigned char *e = buf + 20 + i * 16;
+        u32 koff = key_start + (e[0] | e[1] << 8), fmt = e[2] | e[3] << 8;
+        u32 len = get32(e + 4), off = data_start + get32(e + 12);
+        if (koff >= (u32)n || off + len > (u32)n || fmt != 0x0204)
+            continue;
+        if (strcmp((const char *)buf + koff, key))
+            continue;
+        int c = len < (u32)dn - 1 ? (int)len : dn - 1;
+        memcpy(out, buf + off, c);
+        out[c] = 0;
+        for (char *p = out; *p; p++)          /* one line */
+            if (*p == '\n' || *p == '\r' || *p == '\t')
+                *p = ' ';
+        return 1;
+    }
+    return 0;
+}
+
+/* Read a PARAM.SFO into buf; returns the bytes read (<= 0 if it is not there). */
+static int read_sfo_file(const char *path, unsigned char *buf, int size)
+{
+    SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+    if (fd < 0)
+        return 0;
+    int n = sceIoRead(fd, buf, size);
+    sceIoClose(fd);
+    return n;
+}
+
 static void read_sfo(const char *path, Save *s)
 {
     static unsigned char buf[8192];
-    SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
-    if (fd < 0)
+    int n = read_sfo_file(path, buf, sizeof buf);
+    if (n <= 0)
         return;
-    int n = sceIoRead(fd, buf, sizeof buf);
-    sceIoClose(fd);
-    if (n < 20 || memcmp(buf, "\0PSF", 4))
-        return;
-    u32 key_start = get32(buf + 8), data_start = get32(buf + 12), count = get32(buf + 16);
-    for (u32 i = 0; i < count && 20 + i * 16 + 16 <= (u32)n; i++) {
-        unsigned char *e = buf + 20 + i * 16;
-        u32 key = key_start + (e[0] | e[1] << 8), fmt = e[2] | e[3] << 8;
-        u32 len = get32(e + 4), off = data_start + get32(e + 12);
-        if (key >= (u32)n || off + len > (u32)n || fmt != 0x0204)
-            continue;
-        char *dst = NULL;
-        int dn = 0;
-        if (!strcmp((char *)buf + key, "TITLE")) { dst = s->title; dn = sizeof s->title; }
-        else if (!strcmp((char *)buf + key, "SAVEDATA_TITLE")) { dst = s->stitle; dn = sizeof s->stitle; }
-        else if (!strcmp((char *)buf + key, "SAVEDATA_DETAIL")) { dst = s->detail; dn = sizeof s->detail; }
-        if (!dst)
-            continue;
-        int c = len < (u32)dn - 1 ? (int)len : dn - 1;
-        memcpy(dst, buf + off, c);
-        dst[c] = 0;
-        for (char *p = dst; *p; p++)          /* one line */
-            if (*p == '\n' || *p == '\r' || *p == '\t')
-                *p = ' ';
-    }
+    sfo_string(buf, n, "TITLE", s->title, sizeof s->title);
+    sfo_string(buf, n, "SAVEDATA_TITLE", s->stitle, sizeof s->stitle);
+    sfo_string(buf, n, "SAVEDATA_DETAIL", s->detail, sizeof s->detail);
 }
 
 static void savedata_dir(char *out, size_t n)
@@ -3858,13 +3899,697 @@ static void saves_screen(void)
     pop_layer();
 }
 
+/* --------------------------------------------------------------- UMD dump */
+/*
+ * umd0: is the whole disc as one file - exactly the bytes an .iso holds, so
+ * dumping is reading it from end to end. disc0: is the same disc as a file
+ * system; the title and the disc ID come from its PARAM.SFO.
+ *
+ * The disc goes to the server in pieces of UMD_SPAN bytes, each one a POST
+ * whose body is streamed straight from the drive, so nothing bigger than
+ * UMD_READ is ever held in memory. The server keeps whole pieces only and
+ * says how many bytes it has, so a dump that breaks continues where it
+ * stopped - even days later.
+ */
+
+#define UMD_SPAN (2 * 1024 * 1024)   /* bytes per request: a drop loses little */
+#define UMD_READ (256 * 1024)        /* bytes per read from the drive */
+
+enum { DUMP_SERVER, DUMP_STICK, DUMP_BOTH };
+
+typedef struct {
+    char title[80], disc_id[16], name[112];
+    long long size;                  /* bytes on the disc */
+    long long done;                  /* bytes dumped */
+    long long session;               /* bytes this session, for the speed */
+    u64 start;
+    int target;
+    char note[96];
+    u32 note_color;
+} Dump;
+
+static void draw_dump(void *ctx)
+{
+    Dump *d = ctx;
+    char a[32], b[32], line[160];
+    double secs = (now_us() - d->start) / 1000000.0;
+    double speed = secs > 1.0 ? d->session / secs : 0;
+    double pct = d->size ? 100.0 * d->done / d->size : 0;
+
+    top_bar("Dumping UMD");
+    card(10, 36, SCR_W - 20, 208);
+    int y = text_wrap(FONT_BOLD, 24, 48, SCR_W - 48, 2, WHITE, d->title[0] ? d->title : "UMD disc");
+    snprintf(line, sizeof line, "%s%s%s", d->disc_id,
+             region(d->disc_id)[0] ? "  -  " : "", region(d->disc_id));
+    text_fit(FONT_SMALL, 24, y + 2, SCR_W - 48, TEXT2, line);
+    text_fit(FONT_SMALL, 24, y + 20, SCR_W - 48, DIM,
+             d->target == DUMP_SERVER ? "to the server" :
+             d->target == DUMP_STICK ? "to the Memory Stick" :
+                                       "to the server and the Memory Stick");
+
+    textf(FONT_TITLE, 24, 140, WHITE, "%.1f%%", pct);
+    human_size(a, sizeof a, d->done);
+    human_size(b, sizeof b, d->size);
+    snprintf(line, sizeof line, "%s of %s", a, b);
+    text_right(FONT_BODY, SCR_W - 24, 145, TEXT2, line);
+    progress_bar(24, 170, SCR_W - 48, 10, pct, ACCENT, CYAN);
+
+    if (speed > 0) {
+        int eta = d->size > d->done ? (int)((d->size - d->done) / speed) : 0;
+        int sx = textf(FONT_BOLD, 24, 192, WHITE, "%.0f KB/s", speed / 1024);
+        textf(FONT_BODY, sx + 12, 192, TEXT2, "%d:%02d:%02d left", eta / 3600, eta / 60 % 60, eta % 60);
+    } else {
+        text(FONT_BODY, 24, 192, TEXT2, "measuring speed...");
+    }
+    if (d->note[0])
+        text_fit(FONT_SMALL, 24, 214, SCR_W - 48, d->note_color, d->note);
+    hint_bar("O:Cancel (the dump continues next time)");
+}
+
+/* Keep only what both a FAT card and the server accept in a name. */
+static void safe_filename(const char *in, char *out, size_t n)
+{
+    size_t o = 0;
+    for (; *in && o + 1 < n; in++) {
+        unsigned char c = *in;
+        if (isalnum(c) || c == ' ' || c == '-' || c == '_' || c == '(' || c == ')')
+            out[o++] = c;
+        else if (o && out[o - 1] != ' ')
+            out[o++] = ' ';
+    }
+    while (o && (out[o - 1] == ' ' || out[o - 1] == '.'))
+        o--;
+    out[o] = 0;
+}
+
+/* Title and disc ID of the disc in the drive. */
+static void disc_info(Dump *d)
+{
+    static unsigned char buf[8192];
+    int n = read_sfo_file("disc0:/PSP_GAME/PARAM.SFO", buf, sizeof buf);
+    if (n > 0) {
+        sfo_string(buf, n, "TITLE", d->title, sizeof d->title);
+        sfo_string(buf, n, "DISC_ID", d->disc_id, sizeof d->disc_id);
+    }
+    if (!d->disc_id[0]) {                    /* UMD_DATA.BIN starts with the ID */
+        SceUID fd = sceIoOpen("disc0:/UMD_DATA.BIN", PSP_O_RDONLY, 0);
+        if (fd >= 0) {
+            char raw[24] = "";
+            int got = sceIoRead(fd, raw, sizeof raw - 1);
+            sceIoClose(fd);
+            if (got > 0) {
+                raw[got] = 0;
+                char *bar = strchr(raw, '|');
+                if (bar)
+                    *bar = 0;
+                snprintf(d->disc_id, sizeof d->disc_id, "%s", raw);
+            }
+        }
+    }
+    char *o = d->disc_id;                    /* the server only takes these */
+    for (char *p = d->disc_id; *p; p++)
+        if (isalnum((unsigned char)*p) || *p == '_' || *p == '-')
+            *o++ = *p;
+    *o = 0;
+    if (!d->disc_id[0])
+        snprintf(d->disc_id, sizeof d->disc_id, "UMD");
+}
+
+/* Start the drive and open the disc as one file. Returns the fd, or <0 with
+ * a reason in err. */
+static SceUID umd_open(long long *size, char *err, size_t errn)
+{
+    if (sceUmdCheckMedium() == 0) {
+        snprintf(err, errn, "There is no disc in the drive.");
+        return -1;
+    }
+    int r = sceUmdActivate(1, "disc0:");      /* a disc already in use is fine */
+    if (r < 0)
+        lg("umd: sceUmdActivate returned 0x%08X", r);
+    sceUmdWaitDriveStat(PSP_UMD_READY);
+    SceUID fd = sceIoOpen("umd0:", PSP_O_RDONLY, 0);
+    if (fd < 0) {
+        snprintf(err, errn, "The drive did not open the disc (0x%08X).", fd);
+        lg("umd: sceIoOpen(umd0:) failed 0x%08X", fd);
+        return -1;
+    }
+    *size = sceIoLseek(fd, 0, PSP_SEEK_END);
+    sceIoLseek(fd, 0, PSP_SEEK_SET);
+    if (*size <= 0) {
+        snprintf(err, errn, "The drive did not say how big the disc is.");
+        lg("umd: bad disc size %lld", *size);
+        sceIoClose(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Tell the server which disc is coming; sets the token and the bytes it has. */
+static int umd_begin(Dump *d, char *token, size_t tn, long long *got, char *err, size_t errn)
+{
+    char url[512], enc[240];
+    int status;
+    url_encode(d->title, enc, sizeof enc);
+    snprintf(url, sizeof url, "/psp/umd/begin/%s?size=%lld&title=%s", d->disc_id, d->size, enc);
+    char *r = http_text("POST", url, "", 0, &status);
+    char *tab = r ? strchr(r, '\t') : NULL;
+    if (!r || status != 200) {
+        snprintf(err, errn, "The server refused the dump (HTTP %d).", status);
+        free(r);
+        return -1;
+    }
+    if (!tab) {
+        snprintf(err, errn, "The server sent an answer I do not understand.");
+        free(r);
+        return -1;
+    }
+    *tab = 0;
+    trim(r);
+    snprintf(token, tn, "%s", r);
+    *got = atoll(tab + 1);
+    free(r);
+    return 0;
+}
+
+/* Dump the disc. 1 = done, 0 = cancelled, -1 = error (reason in err). */
+static int dump_disc(Dump *d, SceUID umd, char *err, size_t errn)
+{
+    char url[512], part[320] = "", iso[320] = "", dir[300] = "", token[48] = "";
+    unsigned char *buf = malloc(UMD_READ);
+    SceUID iso_fd = -1;
+    int to_server = d->target != DUMP_STICK, to_stick = d->target != DUMP_SERVER;
+    long long server_got = 0, stick_done = 0, off = 0;
+    int result = -1, tries = 0;
+
+    if (!buf) {
+        snprintf(err, errn, "Out of memory.");
+        return -1;
+    }
+    if (to_server && umd_begin(d, token, sizeof token, &server_got, err, errn) < 0)
+        goto out;
+    if (to_stick) {
+        snprintf(dir, sizeof dir, "%s/ISO", cfg_root);
+        mkdirs(dir);
+        snprintf(iso, sizeof iso, "%s/%s.iso", dir, d->name);
+        snprintf(part, sizeof part, "%s.part", iso);
+        long long have = file_size(part);
+        stick_done = have > 0 ? have - have % UMD_READ : 0;   /* whole reads only */
+        iso_fd = sceIoOpen(part, PSP_O_WRONLY | PSP_O_CREAT, 0777);
+        if (iso_fd < 0) {
+            snprintf(err, errn, "Cannot write to %s.", dir);
+            goto out;
+        }
+    }
+    off = to_server && to_stick ? (server_got < stick_done ? server_got : stick_done)
+                                : to_server ? server_got : stick_done;
+    d->done = off;
+    lg("umd: dumping %s [%s] %lld bytes from %lld, target %d",
+       d->title, d->disc_id, d->size, off, d->target);
+
+    while (off < d->size) {
+        Http h;
+        int broke = 0, cancel = 0;
+        long long span = d->size - off;
+        if (span > UMD_SPAN)
+            span = UMD_SPAN;
+        if (to_server) {
+            snprintf(url, sizeof url, "/psp/umd/put/%s?offset=%lld", token, off);
+            if (http_open(&h, "POST", url, 0, -1, NULL, (int)span) < 0)
+                goto retry;
+        }
+        if (sceIoLseek(umd, off, PSP_SEEK_SET) != off ||
+            (to_stick && sceIoLseek(iso_fd, off, PSP_SEEK_SET) != off)) {
+            snprintf(err, errn, "Lost the place in the file at %lld bytes.", off);
+            if (to_server)
+                http_close(&h);
+            goto out;
+        }
+        for (long long sent = 0; sent < span; ) {
+            int want = (int)(span - sent > UMD_READ ? UMD_READ : span - sent);
+            int got = sceIoRead(umd, buf, want);
+            if (got != want) {                /* a scratched disc or a tired drive */
+                snprintf(err, errn, "Cannot read the disc at %lld bytes (0x%08X).", off + sent, got);
+                lg("umd: read at %lld wanted %d, got %d", off + sent, want, got);
+                if (to_server)
+                    http_close(&h);
+                goto out;
+            }
+            if (to_stick) {
+                if (sceIoWrite(iso_fd, buf, got) != got) {
+                    snprintf(err, errn, "Cannot write to the Memory Stick (is it full?).");
+                    if (to_server)
+                        http_close(&h);
+                    goto out;
+                }
+                if (off + sent + got > stick_done)
+                    stick_done = off + sent + got;
+            }
+            if (to_server) {
+                for (int s = 0; s < got; ) {
+                    int w = net_send(&h, (char *)buf + s, got - s);
+                    if (w <= 0) {
+                        broke = 1;
+                        break;
+                    }
+                    s += w;
+                    d->done = off + sent + s;
+                    d->session += w;
+                    scePowerTick(PSP_POWER_TICK_ALL);   /* no auto sleep */
+                    present();
+                    cancel = cancel || cancel_pressed();
+                }
+            } else {
+                d->session += got;
+                scePowerTick(PSP_POWER_TICK_ALL);
+                present();
+                cancel = cancel || cancel_pressed();
+            }
+            if (broke)
+                break;
+            sent += got;
+            d->done = off + sent;
+            if (cancel) {
+                if (to_server)
+                    http_close(&h);
+                result = 0;
+                goto out;
+            }
+        }
+        if (to_server) {
+            int status = broke ? 0 : (http_headers(&h) == 0 ? h.status : 0);
+            http_close(&h);
+            if (status != 200) {
+                lg("umd: the piece at %lld did not arrive (HTTP %d)", off, status);
+                goto retry;
+            }
+            tries = 0;
+        }
+        off += span;
+        d->done = off;
+        d->note[0] = 0;
+        continue;
+retry:
+        /* The server keeps whole pieces only, so ask it where it really is. */
+        if (++tries > RETRIES) {
+            snprintf(err, errn, "The server stopped answering at %lld bytes.", off);
+            goto out;
+        }
+        snprintf(d->note, sizeof d->note, "Connection lost, trying again (%d of %d)...", tries, RETRIES);
+        d->note_color = YELLOW;
+        present();
+        sceKernelDelayThread(2 * 1000 * 1000);
+        if (cancel_pressed()) {
+            result = 0;
+            goto out;
+        }
+        if (umd_begin(d, token, sizeof token, &server_got, err, errn) < 0)
+            goto out;
+        /* Never jump past what the card holds, or the ISO on it gets a hole:
+         * the server can be ahead after an earlier server-only dump. */
+        off = to_stick && stick_done < server_got ? stick_done : server_got;
+        d->done = off;
+    }
+
+    if (to_server) {
+        int status;
+        snprintf(url, sizeof url, "/psp/umd/commit/%s", token);
+        char *r = http_text("POST", url, "", 0, &status);
+        char *tab = r ? strchr(r, '\t') : NULL;
+        if (status != 200) {
+            snprintf(err, errn, "The server did not take the finished dump (HTTP %d).", status);
+            free(r);
+            goto out;
+        }
+        if (tab) {                            /* the name it was stored as */
+            trim(tab + 1);
+            snprintf(d->name, sizeof d->name, "%s", tab + 1);
+        }
+        free(r);
+    }
+    if (to_stick) {
+        sceIoClose(iso_fd);
+        iso_fd = -1;
+        sceIoRemove(iso);                     /* an older dump of the same disc */
+        if (sceIoRename(part, iso) < 0)
+            lg("umd: cannot rename %s", part);
+    }
+    lg("umd: %s finished, %lld bytes", d->name, d->size);
+    result = 1;
+out:
+    free(buf);
+    if (iso_fd >= 0)
+        sceIoClose(iso_fd);
+    if (result < 0)
+        lg("umd: dump failed: %s", err);
+    return result;
+}
+
+/* Menu entry: look at the disc, ask where it should go, dump it. */
+static void umd_screen(void)
+{
+    Dump d;
+    char err[160] = "", items[3][48], clean[96], a[32], b[32], line[160], url[320];
+    BusyBox box = { "Reading the disc", "Starting the drive...", 0, 0 };
+    SceUID umd;
+    memset(&d, 0, sizeof d);
+
+    push_layer(draw_busy, &box, 0);
+    present();
+    umd = umd_open(&d.size, err, sizeof err);
+    if (umd >= 0) {
+        box.what = "Reading the title...";
+        present();
+        disc_info(&d);
+    }
+    pop_layer();
+    if (umd < 0) {
+        message(RED, "Nothing to dump", err, "Put a UMD in and try again.", "X:OK", PSP_CTRL_CROSS);
+        return;
+    }
+    safe_filename(d.title, clean, sizeof clean);
+    snprintf(d.name, sizeof d.name, "%s%s%s", clean, clean[0] ? "_" : "", d.disc_id);
+    human_size(a, sizeof a, d.size);
+    lg("umd: disc %s [%s], %s", d.title, d.disc_id, a);
+
+    /* what the server has of this disc already */
+    int status, dumped = 0;
+    long long uploaded = 0;
+    snprintf(url, sizeof url, "/psp/umd/status/%s?size=%lld", d.disc_id, d.size);
+    char *st = http_text("GET", url, NULL, 0, &status);
+    if (st && status == 200) {
+        char *tab = strchr(st, '\t');
+        uploaded = atoll(st);
+        dumped = tab ? atoi(tab + 1) : 0;
+    }
+    free(st);
+    if (dumped) {
+        snprintf(line, sizeof line, "The server already has %d dump%s of %s.",
+                 dumped, dumped > 1 ? "s" : "", d.disc_id);
+        message(YELLOW, "This disc is already dumped", line,
+                "Dumping it again makes another file.", "X:OK", PSP_CTRL_CROSS);
+    } else if (uploaded > 0) {
+        human_size(b, sizeof b, uploaded);
+        snprintf(line, sizeof line, "%s of %s is already on the server.", b, a);
+        message(CYAN, "Unfinished dump found", line,
+                "It carries on where it stopped.", "X:OK", PSP_CTRL_CROSS);
+    }
+
+    snprintf(items[0], sizeof items[0], "To the server");
+    snprintf(items[1], sizeof items[1], "To the Memory Stick (ISO/)");
+    snprintf(items[2], sizeof items[2], "To both");
+    int sel = menu(d.title[0] ? d.title : "Dump this disc", items, 3, 0);
+    if (sel < 0) {
+        sceIoClose(umd);
+        return;
+    }
+    d.target = sel;
+
+    if (d.target != DUMP_SERVER) {            /* is there room on the card? */
+        char path[320];
+        snprintf(path, sizeof path, "%s/ISO/%s.iso.part", cfg_root, d.name);
+        long long have = file_size(path), freeb = free_space();
+        long long need = d.size - (have > 0 ? have : 0);
+        if (freeb >= 0 && freeb < need) {
+            human_size(a, sizeof a, need);
+            human_size(b, sizeof b, freeb);
+            snprintf(line, sizeof line, "%s needed, %s free.", a, b);
+            message(RED, "Not enough room on the card", line,
+                    "Dump to the server instead.", "X:OK", PSP_CTRL_CROSS);
+            sceIoClose(umd);
+            return;
+        }
+    }
+    human_size(a, sizeof a, d.size);          /* the space check reused a */
+    snprintf(line, sizeof line, "%s from the disc %s", a, d.disc_id);
+    if (message(ACCENT, "Start the dump?", line,
+                "It takes a while - keep the PSP on the charger.",
+                "X:Start|O:Back", PSP_CTRL_CROSS | PSP_CTRL_CIRCLE) != PSP_CTRL_CROSS) {
+        sceIoClose(umd);
+        return;
+    }
+
+    d.start = now_us();
+    push_layer(draw_dump, &d, 1);
+    int r = dump_disc(&d, umd, err, sizeof err);
+    pop_layer();
+    sceIoClose(umd);
+    send_log();
+    if (r > 0)
+        message(GREEN, "Dump finished", d.name,
+                d.target == DUMP_STICK ? "It is on the card in ISO/." : "It is on the server.",
+                "X:OK", PSP_CTRL_CROSS);
+    else if (r == 0)
+        message(YELLOW, "Dump stopped", "What is already dumped is kept.",
+                "Start it again to carry on.", "X:OK", PSP_CTRL_CROSS);
+    else
+        message(RED, "Dump failed", err, "The log has the details.", "X:OK", PSP_CTRL_CROSS);
+}
+
+/* ------------------------------------------- UMD dumps kept on the server */
+/*
+ * The dumps made above, listed back so they can be copied onto this PSP. They
+ * land in <root>/ISO, where the custom firmware's ISO loader looks for them,
+ * and they come down through the same resumable downloader as the games.
+ */
+
+typedef struct {
+    char name[112];                  /* file name on the server */
+    char title[80];
+    long long size;
+    int here;                        /* already in <root>/ISO, whole */
+} Iso;
+
+static Iso *isos;
+static int iso_count, iso_cap;
+
+typedef struct {
+    int sel, top;
+    float hl;                        /* animated highlight row */
+    int load_failed;
+    long long freeb;                 /* free space, read when the list is read */
+} IsoBrowser;
+
+static void iso_dir(char *out, size_t n)
+{
+    snprintf(out, n, "%s/ISO", cfg_root);
+}
+
+/* Read the list of dumps from the server. 0 = ok, -1 = failed. */
+static int load_isos(void)
+{
+    char dir[300], path[440];
+    int status, result = 0;
+    iso_count = 0;
+    iso_dir(dir, sizeof dir);
+    char *list = http_text("GET", "/psp/umd/list", NULL, 0, &status);
+    if (!list || status != 200) {
+        lg("umd: dump list failed, HTTP %d", status);
+        result = -1;
+    } else {
+        char *save_ptr;
+        for (char *line = strtok_r(list, "\n", &save_ptr); line;
+             line = strtok_r(NULL, "\n", &save_ptr)) {
+            char *f[3];
+            int nf = split_tabs(line, f, 3);
+            if (nf < 2 || !f[0][0])
+                continue;
+            if (iso_count == iso_cap) {
+                int cap = iso_cap ? iso_cap * 2 : 32;
+                Iso *n = realloc(isos, cap * sizeof *n);
+                if (!n)
+                    break;
+                isos = n;
+                iso_cap = cap;
+            }
+            Iso *it = &isos[iso_count++];
+            memset(it, 0, sizeof *it);
+            snprintf(it->name, sizeof it->name, "%s", f[0]);
+            it->size = atoll(f[1]);
+            if (nf >= 3)
+                snprintf(it->title, sizeof it->title, "%s", f[2]);
+            snprintf(path, sizeof path, "%s/%s", dir, it->name);
+            it->here = file_size(path) == it->size;
+        }
+        lg("umd: %d dumps on the server", iso_count);
+    }
+    free(list);
+    return result;
+}
+
+static void draw_isos(void *ctx)
+{
+    IsoBrowser *br = ctx;
+    char line[200], sz[32];
+
+    top_bar("UMD dumps on the server");
+    card(LIST_X - 4, LIST_Y - 4, LIST_W + 8, LIST_ROWS * ROW_H + 8);
+    if (!iso_count) {
+        text_center(FONT_BODY, LIST_X + LIST_W / 2, LIST_Y + 60, TEXT2, "No dumps on the server.");
+        text_center(FONT_SMALL, LIST_X + LIST_W / 2, LIST_Y + 84, DIM,
+                    "Dump a UMD first (START menu).");
+    } else {
+        ease(&br->hl, (float)(br->sel - br->top));
+        clip(LIST_X - 4, LIST_Y, LIST_W + 8, LIST_ROWS * ROW_H);
+        int hy = LIST_Y + (int)(br->hl * ROW_H);
+        rrect(LIST_X, hy, LIST_W - 6, ROW_H, 6, alpha(ACCENT, 140));
+        rrect(LIST_X, hy + 4, 3, ROW_H - 8, 1, CYAN);
+        for (int i = 0; i < LIST_ROWS && br->top + i < iso_count; i++) {
+            int vi = br->top + i, y = LIST_Y + i * ROW_H;
+            Iso *it = &isos[vi];
+            if (it->here)
+                shape(SHAPE_CIRCLE, LIST_X + 8, y + 6, 10, GREEN);
+            text_fit(FONT_BODY, LIST_X + 24, y + 1, LIST_W - 100,
+                     vi == br->sel ? WHITE : RGBA(225, 232, 245, 255),
+                     it->title[0] ? it->title : it->name);
+            human_size(sz, sizeof sz, it->size);
+            text_right(FONT_SMALL, LIST_X + LIST_W - 14, y + 4, vi == br->sel ? WHITE : DIM, sz);
+        }
+        no_clip();
+        if (iso_count > LIST_ROWS) {
+            int track = LIST_ROWS * ROW_H, th = track * LIST_ROWS / iso_count;
+            if (th < 12)
+                th = 12;
+            int ty = LIST_Y + (track - th) * br->top / (iso_count - LIST_ROWS);
+            rrect(LIST_X + LIST_W - 3, LIST_Y, 3, track, 1, RGBA(255, 255, 255, 20));
+            rrect(LIST_X + LIST_W - 3, ty, 3, th, 1, TEXT2);
+        }
+    }
+    if (br->load_failed)
+        text(FONT_SMALL, LIST_X, 235, RED, "Server list failed - SELECT reloads");
+    else
+        textf(FONT_SMALL, LIST_X, 235, DIM, "%d dump%s   -   green = already on this PSP",
+              iso_count, iso_count == 1 ? "" : "s");
+
+    int px = PANEL_X, pw = SCR_W - PANEL_X - 8;
+    card(px, 34, pw, 214);
+    if (iso_count) {
+        Iso *it = &isos[br->sel];
+        int y = text_wrap(FONT_BOLD, px + 10, 44, pw - 20, 3, WHITE,
+                          it->title[0] ? it->title : it->name);
+        y = text_wrap(FONT_SMALL, px + 10, y + 2, pw - 20, 2, TEXT2, it->name);
+        human_size(sz, sizeof sz, it->size);
+        snprintf(line, sizeof line, "%s   -   %s", sz,
+                 strstr(it->name, ".cso") ? "CSO (packed)" : "ISO");
+        text_fit(FONT_SMALL, px + 10, y + 6, pw - 20, CYAN, line);
+        if (br->freeb >= 0) {
+            human_size(sz, sizeof sz, br->freeb);
+            snprintf(line, sizeof line, "%s free on the card", sz);
+            text_fit(FONT_SMALL, px + 10, y + 24, pw - 20, DIM, line);
+        }
+        const char *st = it->here ? "Already on this PSP" : "Not on this PSP";
+        u32 sc = it->here ? GREEN : TEXT2;
+        int sw = text_w(FONT_SMALL, st) + 16;
+        rrect(px + 10, 226, sw, 16, 8, alpha(sc, 50));
+        text(FONT_SMALL, px + 18, 226, sc, st);
+    }
+    hint_bar("X:Copy to PSP|SELECT:Reload|O:Back");
+}
+
+/* Copy one dump into <root>/ISO, resuming an unfinished one. */
+static int download_iso(Iso *it)
+{
+    char base[300];
+    Progress p;
+    iso_dir(base, sizeof base);
+    mkdirs(base);
+    memset(&p, 0, sizeof p);
+    p.base = base;
+    p.folder = "";                   /* the dump is one file, not a game folder */
+    p.local = "";
+    p.title = it->title[0] ? it->title : it->name;
+    p.url_prefix = "/psp/umd/file/";
+    p.index = p.count = 1;
+    p.file_index = p.file_count = 1;
+    p.total = it->size;
+    p.start = now_us();
+    push_layer(draw_progress_screen, &p, 1);
+    int r = download_file(&p, it->name, it->size);
+    pop_layer();
+    send_log();
+    return r;
+}
+
+static void iso_screen(void)
+{
+    static IsoBrowser br;
+    const u32 keys_used = REPEAT_MASK | PSP_CTRL_CROSS | PSP_CTRL_CIRCLE | PSP_CTRL_SELECT;
+    memset(&br, 0, sizeof br);
+    push_layer(draw_isos, &br, 1);
+    present();
+    br.load_failed = load_isos() < 0;
+    br.freeb = free_space();
+
+    for (;;) {
+        if (br.sel >= iso_count)
+            br.sel = iso_count ? iso_count - 1 : 0;
+        if (br.sel < br.top)
+            br.top = br.sel;
+        if (br.sel >= br.top + LIST_ROWS)
+            br.top = br.sel - LIST_ROWS + 1;
+        present();
+        u32 b = pressed() & keys_used;
+        if (!b)
+            continue;
+        if (b & PSP_CTRL_CIRCLE)
+            break;
+        if (b & PSP_CTRL_SELECT) {
+            br.load_failed = load_isos() < 0;
+            br.freeb = free_space();
+            continue;
+        }
+        if (!iso_count)
+            continue;
+        int sel = br.sel;
+        if (b & PSP_CTRL_UP) sel = sel > 0 ? sel - 1 : iso_count - 1;
+        if (b & PSP_CTRL_DOWN) sel = sel < iso_count - 1 ? sel + 1 : 0;
+        if (b & PSP_CTRL_LEFT) sel = sel > LIST_ROWS ? sel - LIST_ROWS : 0;
+        if (b & PSP_CTRL_RIGHT) sel = sel + LIST_ROWS < iso_count ? sel + LIST_ROWS : iso_count - 1;
+        br.sel = sel;
+        if (b & PSP_CTRL_CROSS) {
+            Iso *it = &isos[br.sel];
+            char need_text[32], free_text[32], l1[160], dir[300], path[440];
+            iso_dir(dir, sizeof dir);
+            snprintf(path, sizeof path, "%s/%s.part", dir, it->name);
+            long long have = file_size(path);
+            long long need = it->size - (have > 0 ? have : 0);
+            long long freeb = free_space();
+            if (it->here) {
+                if (!(message(YELLOW, "Already on this PSP", it->name, "Copy it again?",
+                              "X:Copy|O:Back", PSP_CTRL_CROSS | PSP_CTRL_CIRCLE) & PSP_CTRL_CROSS))
+                    continue;
+            } else if (freeb >= 0 && freeb < need) {
+                human_size(need_text, sizeof need_text, need);
+                human_size(free_text, sizeof free_text, freeb);
+                snprintf(l1, sizeof l1, "%s needed, %s free.", need_text, free_text);
+                message(RED, "Not enough room on the card", l1,
+                        "Make some room and try again.", "X:OK", PSP_CTRL_CROSS);
+                continue;
+            }
+            int r = download_iso(it);
+            if (r == DL_OK) {
+                snprintf(l1, sizeof l1, "ISO/%s", it->name);
+                message(GREEN, "Dump copied to the PSP", l1,
+                        "Start it from the firmware's ISO loader.", "X:OK", PSP_CTRL_CROSS);
+            } else if (r != DL_CANCEL) {
+                message(RED, "Copy failed", "What came down is kept as .part.",
+                        "See the log: START menu > View log.", "X:OK", PSP_CTRL_CROSS);
+            }
+            br.load_failed = load_isos() < 0;
+            br.freeb = free_space();
+        }
+    }
+    pop_layer();
+}
+
 static int main_menu(void)
 {
-    char items[11][48];
+    char items[13][48];
     int n, sel = 0;
     for (;;) {
         n = 0;
         snprintf(items[n++], sizeof items[0], "Saves (back up / restore / 100%%)");
+        snprintf(items[n++], sizeof items[0], "Dump the UMD in the drive");
+        snprintf(items[n++], sizeof items[0], "UMD dumps on the server");
         snprintf(items[n++], sizeof items[0], "Search...");
         snprintf(items[n++], sizeof items[0], "Sort by: %s", cfg_sort ? "size (biggest first)" : "name");
         snprintf(items[n++], sizeof items[0], "Download folder: PSP/GAME%s%.20s", cfg_dest[0] ? "/" : "", cfg_dest);
@@ -3879,16 +4604,18 @@ static int main_menu(void)
         switch (sel) {
         case -1: return ACT_NONE;
         case 0: saves_screen(); return ACT_NONE;
-        case 1: search(); return ACT_NONE;
-        case 2: cfg_sort ^= 1; save_settings(); build_view(); return ACT_NONE;
-        case 3: choose_dest(); return ACT_NONE;
-        case 4: cfg_ask_dest ^= 1; save_settings(); break;     /* stay in the menu */
-        case 5: for (int i = 0; i < game_count; i++) games[i].marked = 0; return ACT_NONE;
-        case 6: return ACT_RELOAD;
-        case 7: speed_test(); return ACT_NONE;
-        case 8: view_log(); return ACT_NONE;
-        case 9: send_log_box(); return ACT_NONE;
-        case 10: send_log(); quit(); return ACT_NONE;
+        case 1: umd_screen(); return ACT_NONE;
+        case 2: iso_screen(); return ACT_NONE;
+        case 3: search(); return ACT_NONE;
+        case 4: cfg_sort ^= 1; save_settings(); build_view(); return ACT_NONE;
+        case 5: choose_dest(); return ACT_NONE;
+        case 6: cfg_ask_dest ^= 1; save_settings(); break;     /* stay in the menu */
+        case 7: for (int i = 0; i < game_count; i++) games[i].marked = 0; return ACT_NONE;
+        case 8: return ACT_RELOAD;
+        case 9: speed_test(); return ACT_NONE;
+        case 10: view_log(); return ACT_NONE;
+        case 11: send_log_box(); return ACT_NONE;
+        case 12: send_log(); quit(); return ACT_NONE;
         }
     }
 }

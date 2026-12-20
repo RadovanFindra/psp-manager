@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from common import DATA_DIR, connect, drop_table, table_exists
 from savestore import MAX_UPLOAD, SaveStore, save_info
+from umdstore import UmdStore
 from installer import (build_database, cleanup_work_dir, game_info, game_lists,
                        install_game, is_installed)
 
@@ -41,6 +42,7 @@ for _h in (logging.FileHandler(PSP_SERVER_LOG), logging.StreamHandler()):
     psp_log.addHandler(_h)
 
 SPEEDTEST_MAX = 64 * 2**20
+MAX_SPAN = 16 * 2**20       # largest piece of a UMD dump accepted in one request
 
 
 class DownloadQueue:
@@ -371,7 +373,7 @@ def all_game_ids():
         return [r[0] for r in conn.execute("SELECT ID FROM games ORDER BY Name")]
 
 
-def make_handler(queue, games_dir, password, store):
+def make_handler(queue, games_dir, password, store, umd):
     class Handler(BaseHTTPRequestHandler):
         timeout = 120  # a vanished PSP must not hold a thread forever
 
@@ -498,8 +500,16 @@ def make_handler(queue, games_dir, password, store):
                 self.send_file(urllib.parse.unquote(url.path[len("/psp/file/"):]))
             elif url.path.startswith("/psp/saves/"):
                 self.saves_get(urllib.parse.unquote(url.path[len("/psp/saves/"):]))
+            elif url.path.startswith("/psp/umd/"):
+                self.umd_get(urllib.parse.unquote(url.path[len("/psp/umd/"):]), params)
             elif url.path == "/api/saves":
                 self.send_json({"backups": store.backups(), "library": store.library()})
+            elif url.path == "/api/umd":
+                self.send_json({"dumps": umd.dumps(), "uploads": umd.uploads(),
+                                "auto_cso": umd.auto_cso})
+            elif url.path.startswith("/download-iso/"):
+                name = urllib.parse.unquote(url.path[len("/download-iso/"):])
+                self.send_file(name, umd.dump_path)
             elif url.path.startswith("/download-save/"):
                 self.send_save_zip(urllib.parse.unquote(url.path[len("/download-save/"):]))
             elif url.path.startswith("/download/"):
@@ -514,6 +524,10 @@ def make_handler(queue, games_dir, password, store):
                 return self.receive_psp_log()
             if self.path.startswith("/psp/saves/"):
                 return self.saves_post(urllib.parse.unquote(self.path[len("/psp/saves/"):]))
+            if self.path.startswith("/psp/umd/"):
+                url = urllib.parse.urlparse(self.path)
+                return self.umd_post(urllib.parse.unquote(url.path[len("/psp/umd/"):]),
+                                     urllib.parse.parse_qs(url.query))
             if self.path.startswith("/api/saves/upload"):
                 return self.saves_upload()
             try:
@@ -542,6 +556,21 @@ def make_handler(queue, games_dir, password, store):
                 except ValueError as e:
                     return self.send_json({"message": str(e)}, 404)
                 self.send_json({"message": "Deleted"})
+            elif path == "/api/umd/delete":
+                try:
+                    if data.get("token"):
+                        umd.cancel(data["token"])      # an unfinished upload
+                    else:
+                        umd.delete(data.get("name", ""))
+                except ValueError as e:
+                    return self.send_json({"message": str(e)}, 404)
+                self.send_json({"message": "Deleted"})
+            elif path == "/api/umd/compress":
+                try:
+                    queued = umd.compress(data.get("name", ""), replace=bool(data.get("replace")))
+                except ValueError as e:
+                    return self.send_json({"message": str(e)}, 404)
+                self.send_json({"message": "Compressing" if queued else "Already queued"})
             else:
                 self.send_error(404)
 
@@ -703,6 +732,62 @@ def make_handler(queue, games_dir, password, store):
                 self.plog(400, note=str(e))
                 self.send_error(400, str(e))
 
+        # ----- UMD dumps -----
+        def umd_get(self, rest, params):
+            """What the PSP asks about dumps: list, file/<name> and
+            status/<disc id>?size=N -> "<bytes we have>\t<finished dumps>"."""
+            if rest == "list":
+                dumps = umd.dumps()
+                self.send_text("".join(f"{d['name']}\t{d['size']}\t{d['title']}\n" for d in dumps))
+                self.plog(200, note=f"{len(dumps)} dumps")
+            elif rest.startswith("file/"):
+                self.send_file(rest[len("file/"):], umd.dump_path)
+            elif rest.startswith("status/"):
+                try:
+                    size = int(params.get("size", ["0"])[0])
+                    got, dumps = umd.status(rest[len("status/"):], size)
+                except ValueError as e:
+                    self.plog(400, note=str(e))
+                    return self.send_error(400, str(e))
+                self.send_text(f"{got}\t{dumps}\n")
+                self.plog(200, note=f"{got} bytes here, {dumps} dumps")
+            else:
+                self.send_error(404)
+
+        def umd_post(self, rest, params):
+            """A dump arriving from the PSP: begin/<disc id>, put/<token>,
+            commit/<token>, cancel/<token>."""
+            try:
+                if rest.startswith("begin/"):
+                    size = int(params.get("size", ["0"])[0])
+                    token, got = umd.begin(rest[len("begin/"):], size,
+                                           params.get("title", [""])[0])
+                    self.read_body(0)
+                    self.send_text(f"{token}\t{got}\n")
+                    self.plog(200, note=f"dump of {rest[6:]} ({size} bytes) from {got}")
+                elif rest.startswith("put/"):
+                    t0 = time.monotonic()
+                    offset = int(params.get("offset", ["-1"])[0])
+                    data = self.read_body(MAX_SPAN)
+                    nxt = umd.put(rest[len("put/"):], offset, data)
+                    self.send_text(f"ok\t{nxt}\n")
+                    self.plog(200, len(data), start=t0, note=f"at {offset}")
+                elif rest.startswith("commit/"):
+                    name = umd.commit(rest[len("commit/"):])
+                    self.send_text(f"saved\t{name}\n")
+                    self.plog(200, note=f"dump stored as {name}")
+                elif rest.startswith("cancel/"):
+                    umd.cancel(rest[len("cancel/"):])
+                    self.send_text("ok\n")
+                    self.plog(200, note="dump thrown away")
+                else:
+                    self.send_error(404)
+            except ValueError as e:
+                # "expected offset N" tells the PSP where to carry on from
+                status = 409 if str(e).startswith("expected offset") else 400
+                self.plog(status, note=str(e))
+                self.send_error(status, str(e))
+
         def saves_upload(self):
             """ZIP with one or more saves from the web page -> library."""
             params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -843,6 +928,13 @@ PAGE = """<!DOCTYPE html>
   </div>
 </section>
 
+<section>
+  <h2>UMD dumpy</h2>
+  <p class="muted">Dump spust&iacute;&scaron; v appke na PSP (Menu &gt; Dump the UMD in the drive) &ndash; cez Wi-Fi aj cez USB.
+    Pokojne ho preru&scaron; a pusti znova, pokra&ccaron;uje tam, kde skon&ccaron;il. Dumpuj len vlastn&eacute; hry.</p>
+  <table><tbody id="umd"></tbody></table>
+</section>
+
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -980,9 +1072,53 @@ async function uploadSave() {
   loadSaves();
 }
 
-refresh(); search(); loadSaves();
+function sizeText(bytes) {
+  return bytes >= 2 ** 30 ? (bytes / 2 ** 30).toFixed(2) + ' GB' : Math.round(bytes / 2 ** 20) + ' MB';
+}
+
+async function loadUmd() {
+  const s = await api('/api/umd');
+  const rows = s.uploads.map(u => `<tr><td><b>${esc(u.name)}</b><br>
+    <span class="muted">nahr&aacute;va sa z PSP &middot; za&ccaron;até ${esc(u.started)}</span></td>
+    <td><progress max="100" value="${u.size ? 100 * u.got / u.size : 0}"></progress>
+      ${sizeText(u.got)} / ${sizeText(u.size)}</td>
+    <td><a href="#" onclick="return delUmd(null, '${esc(u.token)}')">zahodi&tcaron;</a></td></tr>`);
+  rows.push(...s.dumps.map(d => {
+    const j = d.job;
+    const state = !j || j.status === 'done' ? ''
+      : j.status === 'running' ? ` &middot; <progress max="100" value="${j.total ? 100 * j.done / j.total : 0}"></progress> komprimujem`
+      : j.status === 'queued' ? ' &middot; <span class="muted">&ccaron;ak&aacute; na kompresiu</span>'
+      : `&middot; <span class="err">kompresia zlyhala: ${esc(j.error)}</span>`;
+    return `<tr><td><b>${esc(d.title)}</b><br><span class="muted">${esc(d.name)} &middot; ${esc(d.date)}</span></td>
+      <td>${sizeText(d.size)} &middot; ${d.format.toUpperCase()}${state}</td>
+      <td><a href="/download-iso/${encodeURIComponent(d.name)}">stiahnu&tcaron;</a>${d.format === 'iso' ?
+        ` &middot; <a href="#" onclick="return csoUmd('${esc(d.name)}', false)">na CSO</a>` +
+        ` &middot; <a href="#" onclick="return csoUmd('${esc(d.name)}', true)">na CSO a zmaza&tcaron; ISO</a>` : ''}
+        &middot; <a href="#" onclick="return delUmd('${esc(d.name)}')">zmaza&tcaron;</a></td></tr>`;
+  }));
+  $('umd').innerHTML = rows.length ? rows.join('') : '<tr><td class="muted">Zatia&lcaron; &zcaron;iadne</td></tr>';
+}
+
+async function delUmd(name, token) {
+  if (!confirm(token ? 'Zahodiť rozrobený dump? Začne odznova.' : 'Zmazať ' + name + '?')) return false;
+  const r = await api('/api/umd/delete', token ? {token} : {name});
+  if (r.message !== 'Deleted') alert(r.message);
+  loadUmd();
+  return false;
+}
+
+async function csoUmd(name, replace) {
+  if (replace && !confirm('Po kompresii zmazať pôvodné ISO?')) return false;
+  const r = await api('/api/umd/compress', {name, replace});
+  if (r.message !== 'Compressing') alert(r.message);
+  loadUmd();
+  return false;
+}
+
+refresh(); search(); loadSaves(); loadUmd();
 setInterval(refresh, 2000);
 setInterval(loadSaves, 20000);
+setInterval(loadUmd, 5000);
 </script>
 </body>
 </html>
@@ -1000,6 +1136,12 @@ def main():
                         help="where save backups and the save library are kept")
     parser.add_argument("--games-dir", default=os.path.join(DATA_DIR, "GAMES"),
                         help="where downloaded games are stored")
+    parser.add_argument("--umd-dir", default=os.path.join(BASE_DIR, "UMD"),
+                        help="where UMD dumps from the PSP are stored")
+    parser.add_argument("--cso", choices=["off", "keep", "replace"], default="off",
+                        help="compress a finished dump to CSO: off (only when you ask on the "
+                             "page), keep (automatically, keeping the ISO) or replace "
+                             "(automatically, removing the ISO)")
     args = parser.parse_args()
 
     games_dir = os.path.abspath(args.games_dir)
@@ -1008,7 +1150,8 @@ def main():
 
     queue = DownloadQueue(games_dir)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(queue, games_dir, args.password,
-                                                                SaveStore(args.saves_dir)))
+                                                                SaveStore(args.saves_dir),
+                                                                UmdStore(args.umd_dir, args.cso)))
     print(f"PSP Manager web: http://{args.host}:{args.port}  (games in {games_dir})")
     if not args.password:
         print("Warning: no --password set, anyone who can reach this port can use it.")
