@@ -31,8 +31,10 @@ from installer import (build_database, cleanup_work_dir, game_info, game_lists,
                        install_game, is_installed)
 
 WORK_DIR = os.path.join(DATA_DIR, ".work")
-PSP_SERVER_LOG = os.path.join(DATA_DIR, "psp-server.log")   # every /psp request
-PSP_CLIENT_LOG = os.path.join(DATA_DIR, "psp-client.log")   # logs uploaded by the PSP app
+LOG_DIR = os.environ.get("PSP_LOG_DIR") or DATA_DIR
+os.makedirs(LOG_DIR, exist_ok=True)
+PSP_SERVER_LOG = os.path.join(LOG_DIR, "psp-server.log")   # every /psp request
+PSP_CLIENT_LOG = os.path.join(LOG_DIR, "psp-client.log")   # logs uploaded by the PSP app
 
 psp_log = logging.getLogger("psp")
 psp_log.setLevel(logging.INFO)

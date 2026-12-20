@@ -6,7 +6,11 @@ services:
       - "${PSP_PORT:-8080}:8080"
     environment:
       PSP_MANAGER_PASSWORD: ${PSP_MANAGER_PASSWORD:-}
+      PSP_LOG_DIR: /data/logs
     volumes:
-      - ./data:/data                          # database, SAVES/, logs
-      - ${PSP_GAMES_DIR:-./data/GAMES}:/data/GAMES   # downloaded games
-      - ${PSP_UMD_DIR:-./data/UMD}:/data/UMD      # UMD disc dumps
+      # host folders, set in .env; the defaults are under ./data
+      - ${PSP_DATA_DIR:-./data}:/data                    # database
+      - ${PSP_GAMES_DIR:-./data/GAMES}:/data/GAMES       # downloaded games
+      - ${PSP_UMD_DIR:-./data/UMD}:/data/UMD             # UMD disc dumps
+      - ${PSP_SAVES_DIR:-./data/SAVES}:/data/SAVES       # save backups and library
+      - ${PSP_LOG_DIR:-./data/logs}:/data/logs           # psp-server.log, psp-client.log
